@@ -41,7 +41,7 @@ func TestRealStdioTimeoutAndRestart(t *testing.T) {
 	first := awaitSnapshot(t, ctx, p, 0)
 	request := FillRequest{
 		RequestID: "b", Session: first.Session, Generation: first.Generation, SnapshotID: first.ID,
-		Token: first.Legs[1].Token, Side: "buy", Shares: decimal.NewFromInt(5), Limit: decimal.New(48, -2), Intent: "taker",
+		Token: first.Legs[1].Token, Side: "buy", Shares: decimal.NewFromInt(5), Limit: decimal.New(48, -2), Intent: "taker", OrderType: "FOK",
 	}
 	timed, stop := context.WithTimeout(ctx, 80*time.Millisecond)
 	defer stop()
@@ -52,6 +52,30 @@ func TestRealStdioTimeoutAndRestart(t *testing.T) {
 	}
 	if err := <-failed; !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("slow fill: %v", err)
+	}
+	resolved, err := p.ResolveFill(ctx, request)
+	if err != nil || resolved.Status != "cancelled" || resolved.Receipt != nil {
+		t.Fatalf("timeout was not atomically cancelled: %+v %v", resolved, err)
+	}
+	// This invocation waits through the fixture's one-second delay. The original
+	// slow invocation and this retry must both be unable to commit after cancel.
+	if _, err := p.Fill(ctx, request); err == nil {
+		t.Fatalf("cancelled request later filled: %v", err)
+	}
+	resolved, err = p.ResolveFill(ctx, request)
+	if err != nil || resolved.Status != "cancelled" || resolved.Receipt != nil {
+		t.Fatalf("cancellation changed after delayed execution: %+v %v", resolved, err)
+	}
+	buy := request
+	buy.RequestID, buy.Token = "a", first.Legs[0].Token
+	filled, err := p.Fill(ctx, buy)
+	if err != nil || filled.Status != "filled" {
+		t.Fatalf("fixture A fill: %+v %v", filled, err)
+	}
+	resolved, err = p.ResolveFill(ctx, buy)
+	if err != nil || resolved.Status != "completed" || resolved.Receipt == nil ||
+		resolved.Receipt.RequestID != buy.RequestID || resolved.Receipt.Status != "filled" {
+		t.Fatalf("committed fill was not recovered: %+v %v", resolved, err)
 	}
 	pidBytes, err := os.ReadFile(pidFile)
 	if err != nil {
@@ -71,6 +95,9 @@ func TestRealStdioTimeoutAndRestart(t *testing.T) {
 	}
 	if _, err := p.Fill(ctx, request); !errors.Is(err, ErrOldSession) {
 		t.Fatalf("old fill: %v", err)
+	}
+	if _, err := p.ResolveFill(ctx, request); !errors.Is(err, ErrOldSession) {
+		t.Fatalf("old receipt resolution: %v", err)
 	}
 }
 

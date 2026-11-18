@@ -12,6 +12,8 @@ type Level struct {
 }
 
 type Leg struct {
+	BookReady        bool             `json:"book_ready"`
+	VerifiedAgeMS    *int64           `json:"verified_age_ms"`
 	RulesFingerprint string           `json:"rules_fingerprint"`
 	Slug             string           `json:"slug"`
 	Outcome          string           `json:"outcome"`
@@ -36,6 +38,7 @@ type MarketTrade struct {
 }
 
 type Snapshot struct {
+	StreamAgeMS *int64        `json:"stream_age_ms"`
 	Trades      []MarketTrade `json:"trades"`
 	WSRTTMS     *int64        `json:"ws_rtt_ms"`
 	FeedError   string        `json:"feed_error"`
@@ -48,6 +51,7 @@ type Snapshot struct {
 }
 
 type FillRequest struct {
+	OrderType  string          `json:"order_type"`
 	RequestID  string          `json:"request_id"`
 	Session    uint64          `json:"-"`
 	Generation string          `json:"generation"`
@@ -66,11 +70,20 @@ type Fill struct {
 }
 
 type FillResult struct {
-	RequestID  string `json:"request_id"`
-	Generation string `json:"generation"`
-	SnapshotID string `json:"snapshot_id"`
-	Token      string `json:"token"`
-	Side       string `json:"side"`
-	Status     string `json:"status"`
-	Fills      []Fill `json:"fills"`
+	ExecutionSnapshotID string `json:"execution_snapshot_id"`
+	ExecutionBook       *Leg   `json:"execution_book"`
+	RequestID           string `json:"request_id"`
+	Generation          string `json:"generation"`
+	SnapshotID          string `json:"snapshot_id"`
+	Token               string `json:"token"`
+	Side                string `json:"side"`
+	Status              string `json:"status"`
+	Fills               []Fill `json:"fills"`
+}
+
+// ResolveResult is an atomic receipt lookup or cancellation acknowledgement.
+// A cancelled request cannot subsequently consume simulated liquidity.
+type ResolveResult struct {
+	Status  string      `json:"status"`
+	Receipt *FillResult `json:"receipt,omitempty"`
 }

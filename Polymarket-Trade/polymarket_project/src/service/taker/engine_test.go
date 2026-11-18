@@ -20,11 +20,12 @@ func level(price, size string) papermcp.Level { return papermcp.Level{Price: d(p
 func testSnapshot(now time.Time) papermcp.Snapshot {
 	stamp, age, rate := now.UnixMilli(), int64(0), d("0.05")
 	makeLeg := func(token string) papermcp.Leg {
-		return papermcp.Leg{Token: token, ExchangeMS: &stamp, ReceiveAgeMS: &age, Tick: d("0.01"),
+		return papermcp.Leg{Token: token, ExchangeMS: &stamp, ReceiveAgeMS: &age,
+			BookReady: true, VerifiedAgeMS: &age, Tick: d("0.01"),
 			Minimum: d("5"), Rate: &rate, Accepting: true,
 			Asks: []papermcp.Level{level("0.48", "100")}, Bids: []papermcp.Level{level("0.45", "100")}}
 	}
-	return papermcp.Snapshot{Session: 1, Generation: "generation", ID: "book", WS: true,
+	return papermcp.Snapshot{Session: 1, Generation: "generation", ID: "book", WS: true, StreamAgeMS: &age,
 		RequestedAt: now, Legs: []papermcp.Leg{makeLeg("a"), makeLeg("b")}}
 }
 
@@ -38,11 +39,11 @@ func requireAmount(t *testing.T, got decimal.Decimal, expected string) {
 func TestSyncBoundary(t *testing.T) {
 	now := time.Now()
 	snapshot := testSnapshot(now)
-	for _, diff := range []int64{199, 200} {
+	for _, diff := range []int64{199, 200, 60_000} {
 		stamp := now.UnixMilli() - diff
 		snapshot.Legs[1].ExchangeMS = &stamp
 		skew, err := Sync(snapshot)
-		if skew.Milliseconds() != diff || (err == nil) != (diff < 200) {
+		if skew.Milliseconds() != diff || err != nil {
 			t.Fatalf("skew %d: got %v %v", diff, skew, err)
 		}
 	}
@@ -110,7 +111,7 @@ func TestPartialAndLateFillAccounting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := runState{View: View{Phase: pendingB, Ledger: Ledger{Cash: d("50")}}, deadline: now}
+	s := runState{View: View{Phase: pendingB, Ledger: Ledger{Cash: d("50")}}, deadline: now.Add(time.Second)}
 	s.Ledger.confirmA([2]string{"a", "b"}, a)
 	s.onExecution(context.Background(), nil, Config{}, event{kind: "b", finished: now.Add(-time.Millisecond), sweep: b}, nil)
 	s.onExecution(context.Background(), nil, Config{}, event{kind: "b", finished: now.Add(-time.Millisecond), sweep: b}, nil)
@@ -154,6 +155,7 @@ func TestRejectMismatchedFill(t *testing.T) {
 	request := fillRequest(1, "a", s, s.Legs[0], "buy", d("5"), d("0.48"))
 	result := papermcp.FillResult{RequestID: request.RequestID, Generation: request.Generation,
 		SnapshotID: request.SnapshotID, Token: request.Token, Side: request.Side, Status: "filled",
+		ExecutionSnapshotID: "execution", ExecutionBook: &s.Legs[0],
 		Fills: []papermcp.Fill{{Price: d("0.48"), Shares: d("5"), Fee: d("0.00001")}}}
 	if _, err := checkFill(request, s.Legs[0], result); err == nil {
 		t.Fatal("wrong fee accepted")
@@ -167,6 +169,10 @@ func (p *exhaustedHedge) Status() papermcp.Status {
 }
 
 func (p *exhaustedHedge) Reconnect() {}
+
+func (p *exhaustedHedge) ResolveFill(context.Context, papermcp.FillRequest) (papermcp.ResolveResult, error) {
+	return papermcp.ResolveResult{Status: "cancelled"}, nil
+}
 
 func (p *exhaustedHedge) Snapshot(ctx context.Context) (papermcp.Snapshot, error) {
 	snapshot := testSnapshot(time.Now())
@@ -188,7 +194,8 @@ func (p *exhaustedHedge) Fill(ctx context.Context, request papermcp.FillRequest)
 	}
 	p.bought.Store(true)
 	return papermcp.FillResult{RequestID: request.RequestID, Generation: request.Generation,
-		SnapshotID: request.SnapshotID, Token: request.Token, Side: request.Side, Status: "filled", Fills: sweep.Fills}, nil
+		SnapshotID: request.SnapshotID, Token: request.Token, Side: request.Side, Status: "filled", Fills: sweep.Fills,
+		ExecutionSnapshotID: "execution", ExecutionBook: &snapshot.Legs[0]}, nil
 }
 
 func TestRunnerHedgeDepthDisappearsAfterA(t *testing.T) {

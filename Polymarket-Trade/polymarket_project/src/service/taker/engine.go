@@ -13,7 +13,6 @@ import (
 
 const (
 	PollInterval = 100 * time.Millisecond
-	MaxSkew      = 200 * time.Millisecond
 	HedgeAfter   = 500 * time.Millisecond
 	MakerBlocked = "[ERROR] Maker blocked: paper-trader does not simulate FIFO queue"
 )
@@ -21,12 +20,13 @@ const (
 const maxExchangeMS int64 = 8_000_000_000_000
 
 var (
-	one        = decimal.NewFromInt(1)
-	half       = decimal.New(5, -1)
-	ErrLocalTS = errors.New("[LOCAL_TS] missing exchange timestamp")
-	ErrSkew    = errors.New("exchange timestamps differ by 200ms or more")
-	ErrStale   = errors.New("stale order book")
-	ErrDepth   = errors.New("insufficient depth")
+	one           = decimal.NewFromInt(1)
+	half          = decimal.New(5, -1)
+	ErrLocalTS    = errors.New("[LOCAL_TS] missing exchange timestamp")
+	ErrStale      = errors.New("stale order book")
+	ErrDepth      = errors.New("insufficient depth")
+	ErrUnverified = errors.New("waiting for verified complete books")
+	ErrStream     = errors.New("market stream heartbeat expired")
 )
 
 type Sweep struct {
@@ -50,40 +50,72 @@ func (s Sweep) Limit() decimal.Decimal {
 }
 
 type Quote struct {
-	Legs     [2]Sweep
-	NetFloor decimal.Decimal
+	Legs      [2]Sweep
+	NetFloor  decimal.Decimal
+	limitCost decimal.Decimal
+}
+
+func buyCostUpperBound(leg papermcp.Leg, shares, limit decimal.Decimal) decimal.Decimal {
+	notional := shares.Mul(limit)
+	if leg.Rate.IsZero() {
+		return notional
+	}
+	// p + rate*p*(1-p) increases on [0, 1] when rate is below 1.
+	// Assign all shares the limit price, then allow half of the final fee
+	// decimal per possible price level for rounding.
+	unroundedFee := shares.Mul(*leg.Rate).Mul(limit).Mul(one.Sub(limit))
+	levels, _ := limit.QuoRem(leg.Tick, 0)
+	return notional.Add(unroundedFee).Add(levels.Mul(decimal.New(5, -6)))
 }
 
 func Sync(s papermcp.Snapshot) (time.Duration, error) {
-	if len(s.Legs) != 2 || s.Legs[0].ReceiveAgeMS == nil || s.Legs[1].ReceiveAgeMS == nil {
+	if len(s.Legs) != 2 {
 		return 0, errors.New("waiting for both books")
 	}
+	for _, leg := range s.Legs {
+		if (leg.BookReady || leg.ReceiveAgeMS != nil) && !validExchangeTime(leg.ExchangeMS) {
+			return 0, ErrLocalTS
+		}
+	}
+	for _, leg := range s.Legs {
+		if !leg.BookReady || leg.VerifiedAgeMS == nil {
+			return 0, ErrUnverified
+		}
+	}
 	a, b := s.Legs[0].ExchangeMS, s.Legs[1].ExchangeMS
-	if a == nil || b == nil || *a <= 0 || *b <= 0 || *a >= maxExchangeMS || *b >= maxExchangeMS {
-		return 0, ErrLocalTS
-	}
 	skew := (time.Duration(*a-*b) * time.Millisecond).Abs()
-	if skew >= MaxSkew {
-		return skew, ErrSkew
-	}
+	// Independent markets need not change together. Freshness is established by
+	// complete-book verification and stream health in ValidateLeg.
 	return skew, nil
+}
+
+func validExchangeTime(stamp *int64) bool {
+	return stamp != nil && *stamp > 0 && *stamp < maxExchangeMS
 }
 
 func ValidateLeg(s papermcp.Snapshot, leg papermcp.Leg, now time.Time, maxAge time.Duration) error {
 	if !s.WS || s.Generation == "" || s.ID == "" || !leg.Accepting || leg.Token == "" {
 		return errors.New("market feed or trading unavailable")
 	}
-	if leg.ExchangeMS == nil || *leg.ExchangeMS <= 0 || *leg.ExchangeMS >= maxExchangeMS {
+	if !validExchangeTime(leg.ExchangeMS) {
 		return ErrLocalTS
 	}
-	if leg.ReceiveAgeMS == nil || *leg.ReceiveAgeMS < 0 || *leg.ReceiveAgeMS > maxAge.Milliseconds() ||
-		s.RequestedAt.IsZero() || now.Before(s.RequestedAt) {
+	if !leg.BookReady || leg.VerifiedAgeMS == nil {
+		return ErrUnverified
+	}
+	if s.RequestedAt.IsZero() || now.Before(s.RequestedAt) || maxAge <= 0 {
 		return ErrStale
 	}
-	receiveAge := time.Duration(*leg.ReceiveAgeMS) * time.Millisecond
-	exchangeAge := now.UnixMilli() - *leg.ExchangeMS
-	if now.Sub(s.RequestedAt) > maxAge-receiveAge || exchangeAge > maxAge.Milliseconds() || exchangeAge < -maxAge.Milliseconds() {
+	elapsed := now.Sub(s.RequestedAt)
+	// Compare bounded millisecond values before converting to durations.
+	if *leg.VerifiedAgeMS < 0 || *leg.VerifiedAgeMS > maxAge.Milliseconds() ||
+		elapsed > maxAge-time.Duration(*leg.VerifiedAgeMS)*time.Millisecond {
 		return ErrStale
+	}
+	const streamTimeout = 25 * time.Second
+	if s.StreamAgeMS == nil || *s.StreamAgeMS < 0 || *s.StreamAgeMS > streamTimeout.Milliseconds() ||
+		elapsed > streamTimeout-time.Duration(*s.StreamAgeMS)*time.Millisecond {
+		return ErrStream
 	}
 	if !leg.Tick.IsPositive() || leg.Tick.GreaterThanOrEqual(one) || !leg.Minimum.IsPositive() ||
 		leg.Rate == nil || leg.Rate.IsNegative() || leg.Rate.GreaterThanOrEqual(one) {
@@ -170,6 +202,7 @@ func CalculateVWAP(s papermcp.Snapshot, shares, payoutFloor, balance decimal.Dec
 			return quote, fmt.Errorf("leg %d: market buy below $1", i+1)
 		}
 		quote.Legs[i] = sweep
+		quote.limitCost = quote.limitCost.Add(buyCostUpperBound(leg, shares, sweep.Limit()))
 	}
 	cost := quote.Legs[0].Cost().Add(quote.Legs[1].Cost())
 	if cost.GreaterThan(balance) {
@@ -180,22 +213,45 @@ func CalculateVWAP(s papermcp.Snapshot, shares, payoutFloor, balance decimal.Dec
 }
 
 func checkFill(request papermcp.FillRequest, leg papermcp.Leg, result papermcp.FillResult) (Sweep, error) {
+	if request.OrderType != "FOK" {
+		return Sweep{}, errors.New("only FOK execution is supported")
+	}
 	if result.RequestID != request.RequestID || result.Generation != request.Generation ||
 		result.SnapshotID != request.SnapshotID || result.Token != request.Token || result.Side != request.Side {
 		return Sweep{}, errors.New("fill identity mismatch")
 	}
-	expected, err := bookSweep(leg, request.Side, request.Shares, request.Limit, request.Intent)
+	if result.ExecutionSnapshotID == "" || result.ExecutionBook == nil {
+		return Sweep{}, errors.New("missing current execution book")
+	}
+	current := *result.ExecutionBook
+	if leg.Token != request.Token || current.Token != request.Token || current.RulesFingerprint != leg.RulesFingerprint ||
+		!current.Tick.Equal(leg.Tick) || !current.Minimum.Equal(leg.Minimum) ||
+		current.Rate == nil || leg.Rate == nil || !current.Rate.Equal(*leg.Rate) {
+		return Sweep{}, errors.New("execution market metadata changed")
+	}
+	if !current.Accepting || !current.BookReady || current.VerifiedAgeMS == nil ||
+		*current.VerifiedAgeMS < 0 || *current.VerifiedAgeMS > 2000 || current.ExchangeMS == nil || *current.ExchangeMS <= 0 ||
+		*current.ExchangeMS >= maxExchangeMS {
+		return Sweep{}, errors.New("execution book is unavailable or unverified")
+	}
+	// The quote only fixes the limit. Match against the depth observed when the
+	// simulator executed, so cancelled liquidity cannot fill from an old quote.
+	expected, err := bookSweep(current, request.Side, request.Shares, request.Limit, request.Intent)
 	if err != nil {
 		return Sweep{}, err
 	}
-	status := "partial"
+	status := "unfilled"
 	if expected.Shares.Equal(request.Shares) {
 		status = "filled"
-	} else if expected.Shares.IsZero() {
-		status = "unfilled"
+		if request.Side == "buy" && expected.Notional.LessThan(one) {
+			return Sweep{}, errors.New("market buy below $1")
+		}
+	} else {
+		// FOK cancels the entire order if the current book cannot fill it all.
+		expected = Sweep{}
 	}
 	if status != result.Status || len(result.Fills) != len(expected.Fills) {
-		return Sweep{}, errors.New("simulated fill does not match pinned book")
+		return Sweep{}, errors.New("simulated FOK fill does not match current execution book")
 	}
 	for i, fill := range result.Fills {
 		match := expected.Fills[i]
@@ -236,18 +292,30 @@ func (l *Ledger) confirmB(sweep Sweep) {
 	}
 	l.Cash = l.Cash.Sub(sweep.Cost())
 	l.Fees = l.Fees.Add(sweep.Fees)
-	l.Paired = Position{Tokens: l.Exposure.Tokens, Shares: sweep.Shares, Cost: basis.Add(sweep.Cost())}
+	l.Paired = Position{Tokens: l.Exposure.Tokens, Shares: l.Paired.Shares.Add(sweep.Shares),
+		Cost: l.Paired.Cost.Add(basis).Add(sweep.Cost())}
 	l.Exposure.Shares = l.Exposure.Shares.Sub(sweep.Shares)
 	l.Exposure.Cost = l.Exposure.Cost.Sub(basis)
 }
 
 func (l *Ledger) hedge(sweep Sweep) decimal.Decimal {
+	if sweep.Shares.IsZero() {
+		return decimal.Zero
+	}
+	basis := l.Exposure.Cost
+	if sweep.Shares.LessThan(l.Exposure.Shares) {
+		basis = basis.Mul(sweep.Shares).DivRound(l.Exposure.Shares, 18)
+	}
 	net := sweep.Notional.Sub(sweep.Fees)
-	pnl := net.Sub(l.Exposure.Cost)
+	pnl := net.Sub(basis)
 	l.Cash = l.Cash.Add(net)
 	l.Fees = l.Fees.Add(sweep.Fees)
 	l.Realized = l.Realized.Add(pnl)
-	l.Exposure = Position{}
+	l.Exposure.Shares = l.Exposure.Shares.Sub(sweep.Shares)
+	l.Exposure.Cost = l.Exposure.Cost.Sub(basis)
+	if l.Exposure.Shares.IsZero() {
+		l.Exposure = Position{}
+	}
 	return pnl
 }
 

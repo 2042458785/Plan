@@ -135,7 +135,7 @@ func verifyTools(ctx context.Context, session *mcp.ClientSession) error {
 	for _, tool := range result.Tools {
 		names[tool.Name] = true
 	}
-	if !names["get_pair_snapshot"] || !names["simulate_fill"] {
+	if !names["get_pair_snapshot"] || !names["simulate_fill"] || !names["resolve_fill"] {
 		return errors.New("missing paper adapter tools")
 	}
 	return nil
@@ -170,6 +170,12 @@ func (p *Provider) Fill(ctx context.Context, request FillRequest) (FillResult, e
 	return result, err
 }
 
+func (p *Provider) ResolveFill(ctx context.Context, request FillRequest) (ResolveResult, error) {
+	var result ResolveResult
+	_, err := p.call(ctx, request.Session, "resolve_fill", request, &result)
+	return result, err
+}
+
 func (p *Provider) call(ctx context.Context, wantSession uint64, name string, args any, output any) (uint64, error) {
 	p.mu.RLock()
 	client, status := p.client, p.status
@@ -184,9 +190,14 @@ func (p *Provider) call(ctx context.Context, wantSession uint64, name string, ar
 	if err != nil {
 		return 0, err
 	}
-	latest := p.Status()
-	if !latest.Ready || latest.Session != status.Session {
-		return 0, ErrOldSession
+	// An old snapshot must not drive a new order. A received fill/resolve
+	// response is evidence for the request sent to its original session even
+	// when a reconnect started while that call was returning.
+	if wantSession == 0 {
+		latest := p.Status()
+		if !latest.Ready || latest.Session != status.Session {
+			return 0, ErrOldSession
+		}
 	}
 	if result.IsError {
 		for _, content := range result.Content {

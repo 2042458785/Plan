@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -177,11 +176,8 @@ func (m *model) dashboardHeader() string {
 	if m.reconnectUntil.IsZero() {
 		if v.LocalTS {
 			syncValue, syncStyle = "[LOCAL_TS]", styles.warning
-		} else if skew, err := taker.Sync(v.Snapshot); err == nil || errors.Is(err, taker.ErrSkew) {
+		} else if skew, err := taker.Sync(v.Snapshot); err == nil {
 			syncValue = skew.String()
-			if err != nil {
-				syncStyle = styles.warning
-			}
 		}
 	}
 	rtt := "--"
@@ -308,7 +304,7 @@ func (m *model) executionSummaryRows(width int) []string {
 		rows = append(rows, trim(m.catalogHelp(), width))
 	} else if reason := m.value.Reason; reason != "" && m.value.Quote == nil {
 		style := styles.text
-		if reason == taker.ErrSkew.Error() || strings.Contains(reason, taker.ErrStale.Error()) || m.value.LocalTS {
+		if strings.Contains(reason, taker.ErrStale.Error()) || m.value.LocalTS {
 			style = styles.warning
 		}
 		rows = append(rows, style.Render(trim(m.form.language.diagnostic(reason), width)))

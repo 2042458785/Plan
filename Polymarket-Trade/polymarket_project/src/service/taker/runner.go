@@ -18,6 +18,12 @@ type MarketIO interface {
 	Reconnect()
 }
 
+type FillResolver interface {
+	ResolveFill(context.Context, papermcp.FillRequest) (papermcp.ResolveResult, error)
+}
+
+var ErrExecutionUnknown = errors.New("execution outcome unknown; reconciliation required")
+
 type Config struct {
 	Balance      decimal.Decimal
 	Shares       decimal.Decimal
@@ -30,13 +36,13 @@ type Config struct {
 
 type View struct {
 	Quote         *Quote
-	SkewRejected  int
 	StaleRejected int
 	MCP           papermcp.Status
 	Snapshot      papermcp.Snapshot
 	Ledger        Ledger
 	Phase         string
 	Paused        bool
+	CooldownUntil time.Time
 	Sync          time.Duration
 	Reason        string
 	LocalTS       bool
@@ -61,12 +67,17 @@ const (
 	pendingB = "B PENDING"
 	hedging  = "HEDGING"
 	failed   = "HEDGE FAILED"
+	cooldown = "COOLDOWN"
+	unknown  = "EXECUTION UNKNOWN"
 )
+
+const hedgeCooldown = 30 * time.Second
+
+const residualMinimumReason = "residual exposure below minimum order size; manual reconciliation required"
 
 type event struct {
 	kind     string
 	id       uint64
-	session  uint64
 	snapshot papermcp.Snapshot
 	sweep    Sweep
 	finished time.Time
@@ -90,6 +101,7 @@ type runState struct {
 	polling         bool
 	recoverExposure bool
 	bProcessed      bool
+	hedgeAttempt    uint64
 }
 
 func (s *runState) log(format string, args ...any) {
@@ -141,6 +153,8 @@ func Run(ctx context.Context, io MarketIO, cfg Config, controls <-chan Command, 
 			case TogglePause:
 				if state.rulesChanged {
 					state.log("Market rules changed; review again before restarting")
+				} else if state.Phase == unknown {
+					state.log("Execution outcome unknown; restart only after reconciliation")
 				} else if state.Phase == failed {
 					state.log("Risk paused; reconnect to retry outstanding hedge")
 				} else {
@@ -163,7 +177,9 @@ func Run(ctx context.Context, io MarketIO, cfg Config, controls <-chan Command, 
 			if status.Session != state.MCP.Session || !status.Ready {
 				state.Snapshot = papermcp.Snapshot{}
 				state.Quote = nil
-				state.Reason = "waiting for new session"
+				if state.Phase != unknown {
+					state.Reason = "waiting for new session"
+				}
 				state.LocalTS = false
 			}
 			state.MCP = status
@@ -182,7 +198,9 @@ func Run(ctx context.Context, io MarketIO, cfg Config, controls <-chan Command, 
 				if result.err != nil {
 					state.Snapshot = papermcp.Snapshot{}
 					state.Quote = nil
-					state.Reason = "snapshot unavailable"
+					if state.Phase != unknown {
+						state.Reason = "snapshot unavailable"
+					}
 					message := result.err.Error()
 					if message != state.lastPollError && !errors.Is(result.err, papermcp.ErrUnavailable) {
 						state.log("Snapshot unavailable: %s", message)
@@ -194,12 +212,8 @@ func Run(ctx context.Context, io MarketIO, cfg Config, controls <-chan Command, 
 					state.onSnapshot(ctx, io, cfg, result, send)
 				}
 			} else if result.id == state.orderID {
-				if result.session != 0 {
-					status := io.Status()
-					if !status.Ready || status.Session != result.session {
-						result.err = papermcp.ErrOldSession
-					}
-				}
+				// A validated receipt remains a fill even if the connection changes
+				// before this event is handled. Discarding it would lose inventory.
 				state.onExecution(ctx, io, cfg, result, send)
 			}
 		}
@@ -255,18 +269,46 @@ func (s *runState) onSnapshot(ctx context.Context, io MarketIO, cfg Config, resu
 		}
 	}
 	if err != nil {
-		if errors.Is(err, ErrSkew) {
-			s.SkewRejected++
-		}
 		if errors.Is(err, ErrStale) {
 			s.StaleRejected++
 		}
-		s.Reason = err.Error()
+		if s.Phase != unknown {
+			s.Reason = err.Error()
+		}
 		return
 	}
 	s.Eligible++
-	if s.rulesChanged || s.Paused || s.Phase == failed {
+	if s.Phase == unknown {
+		s.Reason = ErrExecutionUnknown.Error()
+		return
+	}
+	if s.Phase == failed {
+		if s.Reason == "" {
+			s.Reason = "hedge failed; trading paused"
+		}
+		return
+	}
+	if s.rulesChanged {
+		s.Reason = "market rules changed; review required"
+		return
+	}
+	if s.Paused {
 		s.Reason = "new signals paused"
+		return
+	}
+	if s.Phase == cooldown {
+		if now.Before(s.CooldownUntil) {
+			s.Reason = "cooldown after hedge"
+			return
+		}
+		s.Phase, s.CooldownUntil = idle, time.Time{}
+	}
+	if s.Phase != idle {
+		s.Reason = "waiting for outstanding execution"
+		return
+	}
+	if s.Ledger.Paired.Shares.IsPositive() {
+		s.Reason = "paired position awaiting settlement"
 		return
 	}
 	if !cfg.Reviewed {
@@ -281,6 +323,14 @@ func (s *runState) onSnapshot(ctx context.Context, io MarketIO, cfg Config, resu
 	s.Quote = &quote
 	if !quote.NetFloor.IsPositive() {
 		s.Reason = "no positive net payout floor"
+		return
+	}
+	if quote.limitCost.GreaterThan(s.Ledger.Cash) {
+		s.Reason = "order limits may exceed virtual balance"
+		return
+	}
+	if !quote.limitCost.LessThan(cfg.Shares.Mul(cfg.PayoutFloor)) {
+		s.Reason = "order limits may erase quoted profit"
 		return
 	}
 	s.Profitable++
@@ -300,33 +350,63 @@ func (s *runState) onSnapshot(ctx context.Context, io MarketIO, cfg Config, resu
 	request := fillRequest(s.orderID, "a", snapshot, snapshot.Legs[0], "buy", cfg.Shares, quote.Legs[0].Limit())
 	tokens := [2]string{snapshot.Legs[0].Token, snapshot.Legs[1].Token}
 	// Preserve the target and B price limit across async calls.
-	s.pending = pendingTrade{tokens: tokens, bLimit: quote.Legs[1].Limit()}
+	s.pending = pendingTrade{tokens: tokens, bLimit: quote.Legs[1].Limit(), bLeg: snapshot.Legs[1]}
 	id := s.orderID
 	go func() {
 		call, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 		defer cancel()
 		sweep, err := execute(call, io, request, snapshot.Legs[0])
-		send(event{kind: "a", id: id, session: request.Session, sweep: sweep, finished: time.Now(), err: err})
+		send(event{kind: "a", id: id, sweep: sweep, err: err})
 	}()
 }
 
 type pendingTrade struct {
 	tokens [2]string
 	bLimit decimal.Decimal
+	bLeg   papermcp.Leg
 }
 
 func fillRequest(id uint64, suffix string, snapshot papermcp.Snapshot, leg papermcp.Leg, side string, shares, limit decimal.Decimal) papermcp.FillRequest {
 	return papermcp.FillRequest{RequestID: fmt.Sprintf("%d-%s", id, suffix), Session: snapshot.Session,
 		Generation: snapshot.Generation, SnapshotID: snapshot.ID, Token: leg.Token,
-		Side: side, Shares: shares, Limit: limit, Intent: "taker"}
+		Side: side, Shares: shares, Limit: limit, Intent: "taker", OrderType: "FOK"}
 }
 
 func execute(ctx context.Context, io MarketIO, request papermcp.FillRequest, leg papermcp.Leg) (Sweep, error) {
 	result, err := io.Fill(ctx, request)
 	if err != nil {
-		return Sweep{}, err
+		resolver, ok := io.(FillResolver)
+		if !ok {
+			return Sweep{}, fmt.Errorf("%w: %v", ErrExecutionUnknown, err)
+		}
+		// Cancellation of a local RPC does not prove that the simulator did not
+		// commit. Resolve atomically before booking a zero fill or hedging.
+		resolveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 200*time.Millisecond)
+		defer cancel()
+		resolved, resolveErr := resolver.ResolveFill(resolveCtx, request)
+		if resolveErr != nil {
+			return Sweep{}, fmt.Errorf("%w: %v", ErrExecutionUnknown, resolveErr)
+		}
+		switch resolved.Status {
+		case "cancelled":
+			if resolved.Receipt != nil {
+				return Sweep{}, fmt.Errorf("%w: cancellation contains a receipt", ErrExecutionUnknown)
+			}
+			return Sweep{}, nil
+		case "completed":
+			if resolved.Receipt == nil {
+				return Sweep{}, fmt.Errorf("%w: missing resolved receipt", ErrExecutionUnknown)
+			}
+			result = *resolved.Receipt
+		default:
+			return Sweep{}, fmt.Errorf("%w: invalid resolution status", ErrExecutionUnknown)
+		}
 	}
-	return checkFill(request, leg, result)
+	sweep, err := checkFill(request, leg, result)
+	if err != nil {
+		return Sweep{}, fmt.Errorf("%w: %v", ErrExecutionUnknown, err)
+	}
+	return sweep, nil
 }
 
 func (s *runState) onExecution(ctx context.Context, io MarketIO, cfg Config, result event, send func(event)) {
@@ -335,15 +415,26 @@ func (s *runState) onExecution(ctx context.Context, io MarketIO, cfg Config, res
 		if s.Phase != pendingA {
 			return
 		}
+		if errors.Is(result.err, ErrExecutionUnknown) {
+			s.failUnknown(result.err)
+			return
+		}
 		if result.err != nil || result.sweep.Shares.IsZero() {
 			s.Phase = idle
 			if result.err != nil {
 				s.log("[A REJECTED] %s", result.err)
+			} else {
+				s.Reason = "a FOK unfilled; waiting for new quote"
+				s.log("[A UNFILLED] FOK cancelled; waiting for new quote")
 			}
 			return
 		}
 		s.Ledger.confirmA(s.pending.tokens, result.sweep)
 		s.log("[A FILL] shares=%s cost=%s", result.sweep.Shares, result.sweep.Cost())
+		if s.residualBelowMinimum() {
+			s.failHedge(errors.New(residualMinimumReason))
+			return
+		}
 		s.Phase = pendingB
 		s.bProcessed = false
 		s.deadline = time.Now().Add(HedgeAfter)
@@ -353,41 +444,102 @@ func (s *runState) onExecution(ctx context.Context, io MarketIO, cfg Config, res
 		})
 		s.startB(ctx, io, cfg, send)
 	case "b":
-		if s.Phase != pendingB || s.bProcessed || !result.finished.Before(s.deadline) {
+		if s.Phase != pendingB || s.bProcessed {
 			return
 		}
 		s.bProcessed = true
-		if result.err != nil {
-			s.log("[B UNCONFIRMED] %s", result.err)
+		if errors.Is(result.err, ErrExecutionUnknown) {
+			s.failUnknown(result.err)
 			return
 		}
-		if result.sweep.Cost().GreaterThan(s.Ledger.Cash) {
-			s.log("[B REJECTED] virtual balance insufficient")
+		if result.err != nil {
+			s.log("[B UNCONFIRMED] %s", result.err)
+			if !time.Now().Before(s.deadline) {
+				s.startHedge(ctx, io, cfg, send)
+			}
+			return
+		}
+		if result.sweep.Shares.GreaterThan(s.Ledger.Exposure.Shares) {
+			s.failHedge(errors.New("B fill exceeds outstanding exposure"))
 			return
 		}
 		s.Ledger.confirmB(result.sweep)
-		s.log("[B FILL] shares=%s unpaired=%s", result.sweep.Shares, s.Ledger.Exposure.Shares)
+		if result.sweep.Shares.IsZero() {
+			s.log("[B UNFILLED] FOK cancelled; waiting for hedge deadline")
+		} else {
+			s.log("[B FILL] shares=%s unpaired=%s", result.sweep.Shares, s.Ledger.Exposure.Shares)
+		}
 		if s.Ledger.Exposure.Shares.IsZero() {
 			s.clearDeadline()
 			s.Phase = idle
+			s.Reason = "paired position awaiting settlement"
+		} else if s.residualBelowMinimum() {
+			s.failHedge(errors.New(residualMinimumReason))
+		} else if !time.Now().Before(s.deadline) {
+			s.startHedge(ctx, io, cfg, send)
 		}
 	case "deadline":
 		if s.Phase == pendingB {
-			s.startHedge(ctx, io, cfg, send)
+			if s.cancelB != nil {
+				s.cancelB()
+			}
+			if s.bProcessed {
+				s.startHedge(ctx, io, cfg, send)
+			} else {
+				s.Reason = "confirming B cancellation before hedge"
+			}
 		}
 	case "hedge":
 		if s.Phase != hedging {
 			return
 		}
-		if result.err != nil || !result.sweep.Shares.Equal(s.Ledger.Exposure.Shares) {
-			s.Phase, s.Paused = failed, true
-			s.log("[HEDGE_FAILED] unpaired=%s reason=%v", s.Ledger.Exposure.Shares, result.err)
+		if result.err != nil {
+			if errors.Is(result.err, ErrExecutionUnknown) {
+				s.failUnknown(result.err)
+			} else {
+				s.failHedge(result.err)
+			}
+			return
+		}
+		if result.sweep.Shares.GreaterThan(s.Ledger.Exposure.Shares) || result.sweep.Shares.IsNegative() {
+			s.failHedge(errors.New("hedge fill exceeds outstanding exposure"))
 			return
 		}
 		pnl := s.Ledger.hedge(result.sweep)
-		s.Phase = idle
-		s.log("[HEDGE_LOSS] realized=%s", pnl.StringFixed(5))
+		if result.sweep.Shares.IsPositive() {
+			s.log("[HEDGE_LOSS] realized=%s remaining=%s", pnl.StringFixed(5), s.Ledger.Exposure.Shares)
+		}
+		if s.Ledger.Exposure.Shares.IsPositive() {
+			reason := "hedge incomplete; trading paused"
+			if s.residualBelowMinimum() {
+				reason = residualMinimumReason
+			}
+			s.failHedge(errors.New(reason))
+			return
+		}
+		s.Phase, s.CooldownUntil = cooldown, time.Now().Add(hedgeCooldown)
+		s.Reason = "cooldown after hedge"
+		s.log("[COOLDOWN] trading suspended for 30s after hedge")
 	}
+}
+
+func (s *runState) residualBelowMinimum() bool {
+	return s.Ledger.Exposure.Shares.IsPositive() && len(s.Snapshot.Legs) == 2 &&
+		s.Ledger.Exposure.Shares.LessThan(s.Snapshot.Legs[0].Minimum)
+}
+
+func (s *runState) failHedge(err error) {
+	s.clearDeadline()
+	s.Phase, s.Paused = failed, true
+	s.Reason = err.Error()
+	s.log("[HEDGE_FAILED] unpaired=%s reason=%s", s.Ledger.Exposure.Shares, err)
+}
+
+func (s *runState) failUnknown(err error) {
+	s.clearDeadline()
+	s.Phase, s.Paused = unknown, true
+	s.Reason = ErrExecutionUnknown.Error()
+	s.log("[EXECUTION_UNKNOWN] confirmed_unpaired=%s reason=%s", s.Ledger.Exposure.Shares, err)
 }
 
 func (s *runState) clearDeadline() {
@@ -405,11 +557,10 @@ func (s *runState) startB(ctx context.Context, io MarketIO, cfg Config, send fun
 	call, cancel := context.WithDeadline(ctx, s.deadline)
 	s.cancelB = cancel
 	id, target, pending := s.orderID, s.Ledger.Exposure.Shares, s.pending
-	session := io.Status().Session
 	go func() {
 		defer cancel()
 		sweep, err := executeB(call, io, cfg, id, target, pending)
-		send(event{kind: "b", id: id, session: session, sweep: sweep, finished: time.Now(), err: err})
+		send(event{kind: "b", id: id, sweep: sweep, err: err})
 	}()
 }
 
@@ -430,6 +581,11 @@ func executeB(ctx context.Context, io MarketIO, cfg Config, id uint64, target de
 		}
 	}
 	leg := snapshot.Legs[1]
+	if pending.bLeg.Rate == nil || leg.Rate == nil || !leg.Rate.Equal(*pending.bLeg.Rate) ||
+		!leg.Tick.Equal(pending.bLeg.Tick) || !leg.Minimum.Equal(pending.bLeg.Minimum) ||
+		leg.RulesFingerprint != pending.bLeg.RulesFingerprint {
+		return Sweep{}, errors.New("B market parameters changed after quote")
+	}
 	request := fillRequest(id, "b", snapshot, leg, "buy", target, pending.bLimit)
 	expected, err := bookSweep(leg, "buy", target, pending.bLimit, "taker")
 	if err != nil {
@@ -443,18 +599,23 @@ func executeB(ctx context.Context, io MarketIO, cfg Config, id uint64, target de
 
 func (s *runState) startHedge(ctx context.Context, io MarketIO, cfg Config, send func(event)) {
 	s.clearDeadline()
+	if s.residualBelowMinimum() {
+		s.failHedge(errors.New(residualMinimumReason))
+		return
+	}
 	s.Phase = hedging
+	s.hedgeAttempt++
 	id, exposure := s.orderID, s.Ledger.Exposure
-	session := io.Status().Session
+	attempt := s.hedgeAttempt
 	go func() {
 		call, cancel := context.WithTimeout(ctx, cfg.HedgeTimeout)
 		defer cancel()
-		sweep, err := executeHedge(call, io, cfg, id, exposure)
-		send(event{kind: "hedge", id: id, session: session, sweep: sweep, finished: time.Now(), err: err})
+		sweep, err := executeHedge(call, io, cfg, id, attempt, exposure)
+		send(event{kind: "hedge", id: id, sweep: sweep, err: err})
 	}()
 }
 
-func executeHedge(ctx context.Context, io MarketIO, cfg Config, id uint64, exposure Position) (Sweep, error) {
+func executeHedge(ctx context.Context, io MarketIO, cfg Config, id, attempt uint64, exposure Position) (Sweep, error) {
 	snapshot, err := io.Snapshot(ctx)
 	if err != nil {
 		return Sweep{}, err
@@ -473,6 +634,6 @@ func executeHedge(ctx context.Context, io MarketIO, cfg Config, id uint64, expos
 	if !sweep.Shares.Equal(exposure.Shares) {
 		return Sweep{}, ErrDepth
 	}
-	request := fillRequest(id, "hedge", snapshot, leg, "sell", exposure.Shares, sweep.Limit())
+	request := fillRequest(id, fmt.Sprintf("hedge-%d", attempt), snapshot, leg, "sell", exposure.Shares, sweep.Limit())
 	return execute(ctx, io, request, leg)
 }

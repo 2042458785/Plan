@@ -71,8 +71,8 @@ func TestDashboardShowsIndependentNetworkRTT(t *testing.T) {
 	stampA, stampB := int64(1800000000000), int64(1800000000300)
 	m := model{width: 120, height: 24, session: &session{}, form: newSetup(), value: taker.View{
 		Snapshot: papermcp.Snapshot{WS: true, WSRTTMS: &rtt, Legs: []papermcp.Leg{
-			{ExchangeMS: &stampA, ReceiveAgeMS: &age},
-			{ExchangeMS: &stampB, ReceiveAgeMS: &age},
+			{ExchangeMS: &stampA, ReceiveAgeMS: &age, BookReady: true, VerifiedAgeMS: &age},
+			{ExchangeMS: &stampB, ReceiveAgeMS: &age, BookReady: true, VerifiedAgeMS: &age},
 		}},
 	}}
 	wide := ansi.Strip(m.dashboardHeader())

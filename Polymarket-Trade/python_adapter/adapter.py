@@ -1,4 +1,4 @@
-"""Public Polymarket market-data cache and stateless paper fills over MCP stdio."""
+"""Public Polymarket market-data cache and conservative FOK paper fills over MCP."""
 from __future__ import annotations
 
 import argparse
@@ -19,6 +19,9 @@ from pm_trader.api import GAMMA_BASE, _parse_market
 from websockets.asyncio.client import connect
 
 WS = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+CLOB = "https://clob.polymarket.com"
+BOOK_VERIFY_MS = 2000
+STREAM_TIMEOUT_MS = 25000
 LOG = logging.getLogger("taker.market")
 ONE = Decimal(1)
 ZERO = Decimal(0)
@@ -116,6 +119,7 @@ class Book:
     received_ns: int = 0
     tick: Decimal | None = None
     needs_full_book: bool = False
+    verified_ns: int = 0
 
 
 def update_level(levels: dict[Decimal, Decimal], item: dict) -> None:
@@ -141,6 +145,13 @@ class Feed:
         self.closed_conditions: set[str] = set()
         self.revision = ""
         self.history: OrderedDict[str, tuple[dict, dict[str, int]]] = OrderedDict()
+        self.last_frame_ns = 0
+        self.book_versions: dict[str, int] = {}
+        # Paper fills never change the public book. Keep their reservations across
+        # identical snapshots/reconnects; only removal of a public level clears it.
+        self.consumed: dict[tuple[str, str, Decimal], Decimal] = {}
+        self.receipts: dict[str, tuple[tuple, dict]] = {}
+        self.cancelled: dict[str, tuple] = {}
 
     def reset(self) -> None:
         self.online = False
@@ -149,6 +160,8 @@ class Feed:
         self.books.clear()
         self.closed_conditions.clear()
         self.history.clear()
+        self.last_frame_ns = 0
+        self.book_versions.clear()
         self.generation = uuid4().hex
         self.revision = uuid4().hex
 
@@ -156,6 +169,7 @@ class Feed:
         self.revision = uuid4().hex
 
     def apply(self, message: dict) -> None:
+        self.last_frame_ns = time.monotonic_ns()
         kind = message.get("event_type")
         if kind == "last_trade_price":
             self.record_trade(message)
@@ -163,6 +177,8 @@ class Feed:
         if kind not in ("book", "price_change", "tick_size_change", "market_resolved"):
             return
         stamp = millis(message.get("timestamp"))
+        if stamp is not None and stamp > time.time_ns() // 1_000_000 + 5000:
+            stamp = None
         seen = time.monotonic_ns()
         by_token = {market.token: market for market in self.markets}
         if kind == "market_resolved":
@@ -187,6 +203,8 @@ class Feed:
                 if side not in ("BUY", "SELL"):
                     raise ValueError("invalid price change side")
                 update_level(book.bids if side == "BUY" else book.asks, item)
+                self.prune_consumed(token, book)
+                self.book_versions[token] = self.book_versions.get(token, 0) + 1
                 self.touch(book, stamp, seen)
             return
         token = str(message["asset_id"])
@@ -201,14 +219,27 @@ class Feed:
         if kind == "tick_size_change":
             if prior is not None:
                 prior.tick = decimal(message["new_tick_size"])
-                self.change()
+                self.book_versions[token] = self.book_versions.get(token, 0) + 1
+                self.touch(prior, stamp, seen)
             return
-        book = Book(tick=prior.tick if prior else None)
+        book = Book(tick=prior.tick if prior else None, verified_ns=seen if stamp is not None else 0)
         for key, levels in (("bids", book.bids), ("asks", book.asks)):
             for item in message[key]:
                 update_level(levels, item)
         self.books[token] = book
+        self.prune_consumed(token, book)
+        self.book_versions[token] = self.book_versions.get(token, 0) + 1
         self.touch(book, stamp, seen)
+
+    def prune_consumed(self, token: str, book: Book) -> None:
+        for key in list(self.consumed):
+            asset, side, price = key
+            if asset == token and price not in (book.asks if side == "buy" else book.bids):
+                del self.consumed[key]
+
+    def available(self, token: str, side: str, levels: dict[Decimal, Decimal]) -> dict[Decimal, Decimal]:
+        return {price: remaining for price, size in levels.items()
+                if (remaining := max(ZERO, size - self.consumed.get((token, side, price), ZERO))) > ZERO}
 
     def record_trade(self, message: dict) -> None:
         token = str(message.get("asset_id", ""))
@@ -248,7 +279,9 @@ class Feed:
                        "exchange_ms": book.exchange_ms if book else None, "tick_size": text(tick),
                        "min_order_size": text(market.minimum), "fee_rate": text(market.rate) if market.rate is not None else None,
                        "accepting": market.accepting, "payout": text(market.payout) if market.payout is not None else None,
-                       "asks": self.levels(book.asks) if book else [], "bids": self.levels(book.bids, reverse=True) if book else []}
+                       "book_ready": bool(book and not book.needs_full_book and book.verified_ns and book.exchange_ms),
+                       "asks": self.levels(self.available(market.token, "buy", book.asks)) if book else [],
+                       "bids": self.levels(self.available(market.token, "sell", book.bids), reverse=True) if book else []}
                 legs.append(leg)
             record = {"generation": self.generation, "snapshot_id": self.revision, "legs": legs}
             self.history[self.revision] = (record, received)
@@ -257,19 +290,69 @@ class Feed:
         record, received = self.history[self.revision]
         now = time.monotonic_ns()
         return {**record, "ws_ok": self.online, "ws_rtt_ms": self.ws_rtt_ms, "feed_error": self.last_error,
+                "stream_age_ms": (now - self.last_frame_ns) // 1_000_000 if self.last_frame_ns else None,
                 "trades": list(self.trades), "legs": [
             {**leg, "receive_age_ms": (now - received[leg["token"]]) // 1_000_000
-             if received[leg["token"]] else None} for leg in record["legs"]
+             if received[leg["token"]] else None,
+             "verified_age_ms": (now - self.books[leg["token"]].verified_ns) // 1_000_000
+             if leg["token"] in self.books and self.books[leg["token"]].verified_ns else None}
+            for leg in record["legs"]
         ]}
 
     @staticmethod
     def levels(levels: dict[Decimal, Decimal], reverse: bool = False) -> list[dict]:
         return [{"price": text(p), "size": text(levels[p])} for p in sorted(levels, reverse=reverse)]
 
-    def fill(self, request_id: str, generation: str, snapshot_id: str, token: str,
-             side: str, shares: str, limit: str, intent: str) -> dict:
+    @staticmethod
+    def order_signature(request_id: str, generation: str, snapshot_id: str, token: str,
+                        side: str, shares: str, limit: str, intent: str, order_type: str) -> tuple:
         if intent != "taker":
             raise ValueError(MAKER_BLOCKED)
+        if order_type not in ("", "FOK"):
+            raise ValueError("only FOK paper orders are supported")
+        if not request_id:
+            raise ValueError("request_id is required")
+        quantity, bound = decimal(shares), decimal(limit)
+        if not generation or not snapshot_id or not token or side not in ("buy", "sell"):
+            raise ValueError("invalid order identity or side")
+        if quantity <= ZERO or not ZERO < bound < ONE:
+            raise ValueError("invalid quantity or price limit")
+        return generation, snapshot_id, token, side, quantity, bound, intent, "FOK"
+
+    def resolve_fill(self, request_id: str, generation: str, snapshot_id: str, token: str,
+                     side: str, shares: str, limit: str, intent: str, order_type: str = "FOK") -> dict:
+        """Atomically return a committed receipt or prohibit a delayed paper fill."""
+        signature = self.order_signature(request_id, generation, snapshot_id, token,
+                                         side, shares, limit, intent, order_type)
+        if request_id in self.receipts:
+            prior, receipt = self.receipts[request_id]
+            if signature != prior:
+                raise ValueError("request_id reused with different order")
+            return {"status": "completed", "receipt": receipt}
+        if request_id in self.cancelled:
+            if signature != self.cancelled[request_id]:
+                raise ValueError("request_id reused with different order")
+            return {"status": "cancelled"}
+        if generation != self.generation:
+            raise ValueError("order outcome unknown for obsolete generation")
+        # No await between checking receipts and recording this tombstone.
+        # A delayed simulate_fill must check it before consuming any depth.
+        self.cancelled[request_id] = signature
+        return {"status": "cancelled"}
+
+    def fill(self, request_id: str, generation: str, snapshot_id: str, token: str,
+             side: str, shares: str, limit: str, intent: str, order_type: str = "FOK") -> dict:
+        signature = self.order_signature(request_id, generation, snapshot_id, token,
+                                         side, shares, limit, intent, order_type)
+        if request_id in self.receipts:
+            prior, receipt = self.receipts[request_id]
+            if signature != prior:
+                raise ValueError("request_id reused with different order")
+            return receipt
+        if request_id in self.cancelled:
+            if signature != self.cancelled[request_id]:
+                raise ValueError("request_id reused with different order")
+            raise ValueError("paper order was cancelled")
         if not self.online or generation != self.generation or snapshot_id not in self.history:
             raise ValueError("snapshot no longer available")
         record, _ = self.history[snapshot_id]
@@ -281,6 +364,13 @@ class Feed:
         current_tick = current_book.tick if current_book and current_book.tick is not None else current.tick
         if decimal(leg["tick_size"]) != current_tick or decimal(leg["min_order_size"]) != current.minimum or decimal(leg["fee_rate"]) != current.rate or leg["rules_fingerprint"] != current.rules:
             raise ValueError("market parameters changed after snapshot")
+        execution = self.snapshot()
+        execution_leg = next(value for value in execution["legs"] if value["token"] == token)
+        stream_age = execution["stream_age_ms"]
+        verified_age = execution_leg["verified_age_ms"]
+        if (stream_age is None or stream_age > STREAM_TIMEOUT_MS or not execution_leg["book_ready"]
+                or verified_age is None or verified_age > BOOK_VERIFY_MS):
+            raise ValueError("current order book is not freshly verified")
         with localcontext() as ctx:
             ctx.prec = 80
             quantity, bound, rate = decimal(shares), decimal(limit), decimal(leg["fee_rate"])
@@ -289,7 +379,7 @@ class Feed:
             if side not in ("buy", "sell"):
                 raise ValueError("invalid side")
             remaining, fills = quantity, []
-            for level in leg["asks" if side == "buy" else "bids"]:
+            for level in execution_leg["asks" if side == "buy" else "bids"]:
                 price = decimal(level["price"])
                 if (side == "buy" and price > bound) or (side == "sell" and price < bound):
                     break
@@ -301,9 +391,22 @@ class Feed:
                 remaining -= amount
                 if not remaining:
                     break
-            status = "filled" if not remaining else "partial" if fills else "unfilled"
-            return {"request_id": request_id, "generation": generation, "snapshot_id": snapshot_id,
-                    "token": token, "side": side, "status": status, "fills": fills}
+            # A FOK paper order either reserves the complete requested depth or
+            # consumes nothing. No partial fill is fabricated from a stale quote.
+            if remaining:
+                fills = []
+            else:
+                if side == "buy" and sum(decimal(f["price"]) * decimal(f["shares"]) for f in fills) < ONE:
+                    raise ValueError("market buy notional below one dollar minimum")
+                for fill in fills:
+                    key = (token, side, decimal(fill["price"]))
+                    self.consumed[key] = self.consumed.get(key, ZERO) + decimal(fill["shares"])
+                self.change()
+            receipt = {"request_id": request_id, "generation": generation, "snapshot_id": snapshot_id,
+                       "execution_snapshot_id": execution["snapshot_id"], "execution_book": execution_leg,
+                       "token": token, "side": side, "status": "unfilled" if remaining else "filled", "fills": fills}
+            self.receipts[request_id] = (signature, receipt)
+            return receipt
 
     async def stream(self, client: httpx.AsyncClient) -> None:
         self.reset()
@@ -320,6 +423,7 @@ class Feed:
             tasks = [
                 asyncio.create_task(self.receive(ws)),
                 asyncio.create_task(self.refresh(client)),
+                asyncio.create_task(self.refresh_books(client)),
                 asyncio.create_task(self.measure_rtt(ws)),
             ]
             try:
@@ -341,6 +445,7 @@ class Feed:
                 await pong
             else:
                 self.ws_rtt_ms = round(latency * 1000)
+            self.last_frame_ns = time.monotonic_ns()
             await asyncio.sleep(10)
 
     async def receive(self, ws) -> None:
@@ -359,12 +464,73 @@ class Feed:
                     raise TimeoutError("market WebSocket heartbeat expired")
                 continue
             last_frame = now
+            self.last_frame_ns = time.monotonic_ns()
             if payload == "PONG":
                 continue
             data = json.loads(payload, parse_float=Decimal)
             for event in data if isinstance(data, list) else [data]:
                 if isinstance(event, dict):
                     self.apply(event)
+
+    async def verify_book(self, client: httpx.AsyncClient, market: Market) -> bool:
+        """Confirm a complete public book without racing newer streamed updates."""
+        generation = self.generation
+        version = self.book_versions.get(market.token, 0)
+        started = time.monotonic_ns()
+        response = await client.get(f"{CLOB}/book", params={"token_id": market.token}, timeout=2)
+        response.raise_for_status()
+        raw = json.loads(response.content, parse_float=Decimal)
+        if str(raw.get("asset_id", "")) != market.token or raw.get("market") != market.condition:
+            raise ValueError("REST book identity does not match selected market")
+        stamp = millis(raw.get("timestamp"))
+        if stamp is None or stamp > time.time_ns() // 1_000_000 + 5000:
+            raise ValueError("invalid REST book timestamp")
+        tick, minimum = decimal(raw["tick_size"]), decimal(raw["min_order_size"])
+        if not ZERO < tick < ONE or minimum != market.minimum:
+            raise ValueError("REST book parameters do not match market")
+        book = Book(tick=tick, verified_ns=started)
+        for side, levels in (("asks", book.asks), ("bids", book.bids)):
+            for item in raw[side]:
+                update_level(levels, item)
+        # No await between these guards and publication.
+        if generation != self.generation:
+            return False
+        current = next((m for m in self.markets if m.token == market.token), None)
+        if current != market:
+            return False
+        prior = self.books.get(market.token)
+        if version != self.book_versions.get(market.token, 0):
+            # A racing response may verify an identical full state, but must
+            # never replace a streamed update (including equal timestamps).
+            if (prior and not prior.needs_full_book and prior.exchange_ms is not None
+                    and stamp == prior.exchange_ms and tick == (prior.tick or market.tick)
+                    and book.asks == prior.asks and book.bids == prior.bids):
+                prior.verified_ns = max(prior.verified_ns, started)
+                return True
+            return False
+        if prior and prior.last_exchange_ms is not None and stamp < prior.last_exchange_ms:
+            return False
+        self.books[market.token] = book
+        self.prune_consumed(market.token, book)
+        self.book_versions[market.token] = version + 1
+        self.touch(book, stamp, time.monotonic_ns())
+        return True
+
+    async def refresh_books(self, client: httpx.AsyncClient) -> None:
+        async def verify(market: Market) -> str:
+            try:
+                await self.verify_book(client, market)
+                return ""
+            except (ValueError, KeyError, TypeError, ArithmeticError, httpx.HTTPError) as exc:
+                # Keep the WS session alive. Its old verification expires after
+                # two seconds, so a failed refresh cannot authorize an order.
+                return "book verification: " + (str(exc)[:200] or type(exc).__name__)
+
+        while True:
+            started = time.monotonic()
+            errors = await asyncio.gather(*(verify(m) for m in self.markets if m.accepting))
+            self.last_error = " | ".join(error for error in errors if error)
+            await asyncio.sleep(max(0, 1 - (time.monotonic() - started)))
 
     async def refresh(self, client: httpx.AsyncClient) -> None:
         while True:
@@ -418,10 +584,15 @@ async def serve(args) -> None:
 
     @server.tool()
     async def simulate_fill(request_id: str, generation: str, snapshot_id: str, token: str,
-                      side: str, shares: str, limit: str, intent: str) -> dict:
+                      side: str, shares: str, limit: str, intent: str, order_type: str = "FOK") -> dict:
         if args.miss_b and token == "fixture-1" and side == "buy":
             await asyncio.sleep(1)
-        return feed.fill(request_id, generation, snapshot_id, token, side, shares, limit, intent)
+        return feed.fill(request_id, generation, snapshot_id, token, side, shares, limit, intent, order_type)
+
+    @server.tool()
+    async def resolve_fill(request_id: str, generation: str, snapshot_id: str, token: str,
+                           side: str, shares: str, limit: str, intent: str, order_type: str = "FOK") -> dict:
+        return feed.resolve_fill(request_id, generation, snapshot_id, token, side, shares, limit, intent, order_type)
 
     task = asyncio.create_task(feed.fixture() if args.fixture else feed.run())
     try:
