@@ -20,11 +20,6 @@ const emit = defineEmits<{
 }>()
 
 const catalog = ref<HTMLElement | null>(null)
-const defaultCover = assetUrl('/images/quick-cover.jpg')
-function restoreCover(event: Event) {
-  const image = event.currentTarget as HTMLImageElement
-  if (image.getAttribute('src') !== defaultCover) image.src = defaultCover
-}
 const quickHome = import.meta.env.BASE_URL
 const price = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 
@@ -42,10 +37,18 @@ function selectCategory(name: string) {
 <template>
   <div class="quick-shop">
     <header class="quick-header">
-      <a class="quick-brand" :href="quickHome" aria-label="快速小程序首页">
+      <div class="quick-brand">
         <span class="quick-monogram" aria-hidden="true">S</span>
-        <h1 class="quick-wordmark">{{ settings.name }}<small>快速小程序</small></h1>
-      </a>
+        <div class="quick-brand-copy">
+          <h1 class="quick-wordmark"><a :href="quickHome">{{ settings.name }}</a></h1>
+          <p class="quick-brand-note">
+            <span class="quick-shop-state" :class="{ open: settings.open }" role="status">
+              <i aria-hidden="true"></i>{{ settings.open ? '接受预约' : '暂停预约' }}
+            </span>
+            <span>将日常交给心动</span>
+          </p>
+        </div>
+      </div>
       <div class="quick-actions">
         <button type="button" aria-label="我的账号与预约" @click="emit('openOrders')">
           <Icon name="user" :size="20" />
@@ -58,18 +61,6 @@ function selectCategory(name: string) {
     </header>
 
     <main class="quick-main">
-      <div class="quick-cover">
-        <img :src="settings.quickCover ? assetUrl(settings.quickCover) : defaultCover"
-          alt="" fetchpriority="high" @error="restoreCover" />
-      </div>
-
-      <div class="quick-notice">
-        <span class="quick-shop-state" :class="{ open: settings.open }">
-          <i aria-hidden="true"></i>{{ settings.open ? '接受预约' : '暂停预约' }}
-        </span>
-        <p v-if="settings.announcement">{{ settings.announcement }}</p>
-      </div>
-
       <section ref="catalog" class="quick-catalog" :class="{ 'quick-catalog-empty': categories.length <= 1 }" aria-label="商品分类和列表">
         <nav v-if="categories.length > 1" class="quick-sidebar" aria-label="商品分类">
           <p class="quick-side-label">分类</p>
@@ -160,7 +151,6 @@ function selectCategory(name: string) {
 
 .quick-brand,
 .quick-actions,
-.quick-notice,
 .quick-shop-state,
 .quick-footer > span {
   display: flex;
@@ -168,18 +158,27 @@ function selectCategory(name: string) {
 }
 
 .quick-brand { gap: 11px; min-width: 0; }
+.quick-brand-copy { min-width: 0; }
 .quick-wordmark {
   margin: 0;
   font: 600 19px/1.25 var(--quick-serif);
   letter-spacing: .035em;
-  overflow-wrap: anywhere;
 }
-.quick-wordmark small {
+.quick-wordmark a {
   display: block;
-  margin-top: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quick-brand-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  margin: 4px 0 0;
   color: var(--quick-muted);
-  font: 400 11px/1.25 system-ui, sans-serif;
-  letter-spacing: .1em;
+  font-size: 12px;
+  line-height: 1.45;
 }
 .quick-monogram {
   display: grid;
@@ -197,23 +196,11 @@ function selectCategory(name: string) {
 .quick-bag-count { position: absolute; top: 1px; right: 0; min-width: 18px; padding: 2px 4px; border-radius: 16px; background: #424636; color: #fff; font-size: 10px; }
 .quick-main { max-width: 1160px; margin: auto; padding: 24px 20px 52px; }
 
-.quick-cover {
-  position: relative;
-  height: clamp(218px, 39vw, 465px);
-  animation: quick-reveal .56s var(--motion-ease) both;
-  overflow: hidden;
-  border-radius: 18px;
-  background: #ebe2d4;
-}
-.quick-cover > img { display: block; width: 100%; height: 100%; object-fit: cover; animation: quick-drift .9s var(--motion-ease) both; }
-
-.quick-notice { gap: 12px; padding: 15px 0; border-bottom: 1px solid var(--quick-line); color: var(--quick-muted); font-size: 13px; }
-.quick-shop-state { gap: 7px; flex-shrink: 0; font-weight: 600; }
+.quick-shop-state { gap: 5px; flex-shrink: 0; font-weight: 600; }
 .quick-shop-state i { width: 7px; height: 7px; border-radius: 50%; background: #947250; }
 .quick-shop-state.open i { background: #617746; }
-.quick-notice p { min-width: 0; overflow-wrap: anywhere; }
 
-.quick-catalog { display: grid; grid-template-columns: 164px minmax(0, 1fr); gap: 30px; margin-top: 24px; scroll-margin-top: 88px; }
+.quick-catalog { display: grid; grid-template-columns: 164px minmax(0, 1fr); gap: 30px; scroll-margin-top: 88px; }
 .quick-sidebar { position: sticky; top: 88px; align-self: start; max-height: calc(100vh - 100px); overflow: auto; border-right: 1px solid var(--quick-line); }
 .quick-side-label { padding: 3px 12px 10px; color: var(--quick-muted); font-size: 12px; }
 .quick-sidebar button { display: block; width: 100%; min-height: 48px; padding: 9px 10px; border-left: 2px solid transparent; border-radius: 0 8px 8px 0; color: inherit; font-size: 14px; text-align: left; overflow-wrap: anywhere; }
@@ -238,11 +225,6 @@ function selectCategory(name: string) {
 .quick-footer > span { gap: 6px; }
 .quick-footer-mark { margin-left: auto; letter-spacing: .12em; }
 
-@keyframes quick-drift {
-  from { transform: scale(1.025); }
-  to { transform: scale(1); }
-}
-
 @keyframes quick-reveal {
   from { opacity: 0; transform: translateY(7px); }
   to { opacity: 1; transform: translateY(0); }
@@ -254,15 +236,13 @@ function selectCategory(name: string) {
 }
 
 @media (max-width: 560px) {
-  .quick-header { min-height: 62px; padding: 6px 10px; }
+  .quick-header { min-height: 62px; padding: 6px 10px; gap: 8px; }
   .quick-brand { gap: 9px; }
   .quick-wordmark { font-size: 16px; }
   .quick-monogram { flex-basis: 32px; height: 32px; font-size: 21px; }
   .quick-actions { gap: 0; }
   .quick-main { padding: 10px 10px 32px; }
-  .quick-cover { height: auto; aspect-ratio: 1.54; border-radius: 13px; }
-  .quick-cover > img { position: absolute; inset: 0; }
-  .quick-catalog { grid-template-columns: 85px minmax(0, 1fr); gap: 10px; margin-top: 15px; scroll-margin-top: 72px; }
+  .quick-catalog { grid-template-columns: 85px minmax(0, 1fr); gap: 10px; scroll-margin-top: 72px; }
   .quick-sidebar { top: 72px; max-height: calc(100vh - 78px); }
   .quick-side-label { padding-left: 7px; }
   .quick-sidebar button { padding: 8px 5px 8px 7px; font-size: 12px; }
@@ -275,7 +255,7 @@ function selectCategory(name: string) {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .quick-cover, .quick-cover > img, .quick-grid { animation: none; }
+  .quick-grid { animation: none; }
   .quick-product-photo img { transition: none; }
 }
 .quick-catalog.quick-catalog-empty { grid-template-columns: minmax(0, 1fr); }
