@@ -16,8 +16,6 @@
 .optional-product-fields { margin: 16px 0; }
 .category-editor { max-width: calc(100vw - 28px); }
 
-.settings-cover-preview { max-width: 480px; aspect-ratio: 1.54; border-radius: 12px; margin-bottom: 10px; background: #eee9dc; overflow: hidden; }
-.settings-cover-preview img { width: 100%; height: 100%; object-fit: cover; }
 
 .inventory-list { margin: 0; padding: 0; list-style: none; }
 .inventory-row {
