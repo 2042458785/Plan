@@ -111,7 +111,8 @@ const year=new Date().getFullYear()
 function notify(t){toast.value=t;clearTimeout(toastTimer);toastTimer=setTimeout(()=>toast.value='',3800)}
 
 function updateTitle() {
-  document.title = settings.value.name + ' · 快速小程序'
+  const status = settings.value.open ? '接受预约' : '暂停预约'
+  document.title = `${settings.value.name} · ${status} · 将日常交给心动`
 }
 
 function refresh() {
