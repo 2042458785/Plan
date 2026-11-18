@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"Polymarket/src/pkg/papermcp"
@@ -106,7 +107,7 @@ func (m *model) workspaceView() string {
 	if m.preview != nil {
 		bookTitle = l.text("订单簿 · 只读预览 [O]", "ORDER BOOK · PREVIEW [O]")
 	}
-	book := drawPane(bookTitle, m.depthRows(bookWidth-2, topHeight-5), bookWidth, topHeight, !m.catalogActive && m.bookFocus)
+	book := drawPane(bookTitle, m.depthRows(bookWidth-2, topHeight-6), bookWidth, topHeight, !m.catalogActive && m.bookFocus)
 	marketsTitle := l.text("市场列表", "MARKETS")
 	marketFocus := m.catalogActive && m.catalog.pane == 2
 	var top []string
@@ -142,6 +143,9 @@ func (m *model) dashboardHeader() string {
 	if phase == "" {
 		phase = l.text("等待信号", "IDLE")
 	}
+	if v.Phase == "IDLE" && v.Ledger.Paired.Shares.IsPositive() {
+		phase = l.text("持仓待结算", "AWAITING SETTLEMENT")
+	}
 	switch {
 	case m.quitting:
 		phase = styles.warning.Render(l.text("正在退出", "EXITING"))
@@ -150,7 +154,8 @@ func (m *model) dashboardHeader() string {
 		if v.Paused {
 			phase = styles.warning.Render(l.text("恢复请求", "RESUME REQUESTED"))
 		}
-	case v.Phase == "HEDGE FAILED" || v.Phase == "HEDGING" || v.Ledger.Exposure.Shares.IsPositive():
+	case v.Phase == "HEDGE FAILED" || v.Phase == "HEDGING" || v.Phase == "COOLDOWN" ||
+		v.Phase == "EXECUTION UNKNOWN" || v.Ledger.Exposure.Shares.IsPositive():
 		phase = styles.warning.Render(phase)
 	case v.Paused:
 		phase = styles.warning.Render(l.text("已暂停", "PAUSED"))
@@ -185,10 +190,14 @@ func (m *model) dashboardHeader() string {
 		rtt = fmt.Sprintf("%dms", *v.Snapshot.WSRTTMS)
 	}
 
-	line := phase + " | " + mcp + " | " + ws
+	mode := [...]string{
+		l.text("演示", "DEMO"), l.text("超时演示", "TIMEOUT DEMO"),
+		l.text("只观察", "WATCH ONLY"), l.text("真实模拟", "LIVE PAPER"),
+	}[m.form.mode]
+	line := "[" + mode + "] " + phase + " | " + mcp + " | " + ws
 	for _, item := range []string{
-		l.text("时间差:", "Sync:") + syncStyle.Render(syncValue),
 		l.text("行情往返:", "Feed RTT:") + rtt,
+		l.text("时间差:", "Book skew:") + syncStyle.Render(syncValue),
 		l.text("余额:$", "Cash:$") + money(v.Ledger.Cash),
 		l.text("已实现:$", "Realized:$") + signedValue(v.Ledger.Realized, money(v.Ledger.Realized)),
 	} {
@@ -210,7 +219,7 @@ func (m *model) workspaceFooter() string {
 func (m *model) catalogHelp() string {
 	l := m.form.language
 	if m.session != nil {
-		return l.text("[Enter] 搜索/打开/预览 [O] 是/否 [Tab] 切换 [Esc] 返回", "[Enter] Search/Open/Preview [O] Yes/No [Tab] Focus [Esc] Back")
+		return l.text("[Enter] 只读预览 [A/B] 返回策略 [O] 是/否 [Esc] 返回", "[Enter] Read-only preview [A/B] Strategy [O] Yes/No [Esc] Back")
 	}
 	leg := "A"
 	if m.catalog != nil && m.catalog.target == fieldB {
@@ -239,8 +248,8 @@ func (m *model) executionSummary() string {
 	}
 	cost := q.Legs[0].Cost().Add(q.Legs[1].Cost())
 	net := q.NetFloor.StringFixed(5)
-	return l.text("含费成本 $", "All-in cost $") + cost.StringFixed(5) +
-		l.text("  最低净额 ", "  Net floor ") + signedValue(q.NetFloor, net)
+	return l.text("报价含费 $", "Quote cost $") + cost.StringFixed(5) +
+		l.text("  预计最低净收益 ", "  Est. net floor ") + signedValue(q.NetFloor, net)
 }
 
 func (m *model) accountRows() []string {
@@ -250,7 +259,7 @@ func (m *model) accountRows() []string {
 		l.text("可用  $", "Cash  $") + money(account.Cash),
 		l.text("已实现  $", "Realized  $") + signedValue(account.Realized, account.Realized.StringFixed(5)),
 		l.text("手续费  $", "Fees  $") + account.Fees.StringFixed(5),
-		l.text("配对 / 单腿  ", "Paired / exposed  ") + account.Paired.Shares.String() + " / " + exposureValue(account.Exposure.Shares),
+		l.text("待结算 / 单腿  ", "Unsettled / exposed  ") + account.Paired.Shares.String() + " / " + exposureValue(account.Exposure.Shares),
 		l.text("持仓成本  $", "Position cost  $") + account.Paired.Cost.Add(account.Exposure.Cost).StringFixed(5),
 	}
 }
@@ -283,10 +292,14 @@ func actionStyle(entry string) (lipgloss.Style, bool) {
 	_, message, _ := strings.Cut(entry, " ")
 	switch {
 	case strings.HasPrefix(message, "[HEDGE"), strings.HasPrefix(message, "[WARNING]"),
+		strings.HasPrefix(message, "[COOLDOWN]"),
+		strings.HasPrefix(message, "[EXECUTION_UNKNOWN]"), strings.HasPrefix(message, "Execution outcome unknown"),
 		strings.HasPrefix(message, "[LOCAL_TS]"), strings.HasPrefix(message, "Market rules changed"),
 		strings.HasPrefix(message, "Risk paused"), strings.HasPrefix(message, "WS: DOWN"),
 		strings.HasPrefix(message, "MCP: DEAD"), strings.HasPrefix(message, "[A REJECTED]"),
-		strings.HasPrefix(message, "[B REJECTED]"), strings.HasPrefix(message, "[B UNCONFIRMED]"):
+		strings.HasPrefix(message, "[A UNFILLED]"),
+		strings.HasPrefix(message, "[B REJECTED]"), strings.HasPrefix(message, "[B UNFILLED]"),
+		strings.HasPrefix(message, "[B UNCONFIRMED]"):
 		return styles.warning, true
 	case strings.HasPrefix(message, "[A FILL]"), strings.HasPrefix(message, "[B FILL]"):
 		return styles.buy, true
@@ -302,12 +315,20 @@ func (m *model) executionSummaryRows(width int) []string {
 	var rows []string
 	if m.catalogActive && m.session != nil {
 		rows = append(rows, trim(m.catalogHelp(), width))
-	} else if reason := m.value.Reason; reason != "" && m.value.Quote == nil {
+	}
+	if reason := m.value.Reason; reason != "" {
 		style := styles.text
-		if strings.Contains(reason, taker.ErrStale.Error()) || m.value.LocalTS {
+		if strings.Contains(reason, taker.ErrStale.Error()) || strings.Contains(reason, taker.ErrUnverified.Error()) ||
+			strings.Contains(reason, taker.ErrStream.Error()) || m.value.LocalTS || m.value.Phase == "HEDGE FAILED" ||
+			m.value.Phase == "COOLDOWN" || m.value.Phase == "EXECUTION UNKNOWN" {
 			style = styles.warning
 		}
-		rows = append(rows, style.Render(trim(m.form.language.diagnostic(reason), width)))
+		message := m.form.language.diagnostic(reason)
+		if reason == "cooldown after hedge" && !m.value.CooldownUntil.IsZero() {
+			seconds := max(0, (time.Until(m.value.CooldownUntil)+time.Second-1)/time.Second)
+			message += fmt.Sprintf(m.form.language.text("，%d 秒后重试", "; retry in %ds"), seconds)
+		}
+		rows = append(rows, style.Render(trim(message, width)))
 	}
 	if summary := m.executionSummary(); summary != "" {
 		rows = append(rows, summary)
@@ -358,7 +379,7 @@ func (m *model) depthRows(width, count int) []string {
 	}
 	name := l.yesNo(leg.Outcome == "Yes") + " · " + label
 	sideWidth := (width - 1) / 2
-	rows := []string{trim(name, width), styles.buy.Render(pad(l.text("买盘", "BIDS"), sideWidth)) + " " + styles.sell.Render(l.text("卖盘", "ASKS"))}
+	rows := []string{trim(name, width), m.bookVerification(leg, width), styles.buy.Render(pad(l.text("买盘", "BIDS"), sideWidth)) + " " + styles.sell.Render(l.text("卖盘", "ASKS"))}
 	columns := depthColumns(l, sideWidth, precision)
 	rows = append(rows, styles.title.Render(columns+" "+columns))
 	maximumOffset := max(0, max(len(leg.Bids), len(leg.Asks))-count)
@@ -366,6 +387,21 @@ func (m *model) depthRows(width, count int) []string {
 	bids := depthSide(leg.Bids, offset, count, sideWidth, precision, styles.buy)
 	asks := depthSide(leg.Asks, offset, count, sideWidth, precision, styles.sell)
 	return append(rows, joinPanes(bids, asks)...)
+}
+
+func (m *model) bookVerification(leg papermcp.Leg, width int) string {
+	l := m.form.language
+	if m.preview != nil {
+		return trim(l.text("只读 · 每5秒刷新 · 不参与交易", "Read only · 5s refresh · no trading"), width)
+	}
+	if !leg.BookReady || leg.VerifiedAgeMS == nil || *leg.VerifiedAgeMS < 0 {
+		return styles.warning.Render(trim(l.text("盘口未核验，等待完整数据", "Book unverified; waiting for complete data"), width))
+	}
+	message := l.text("距盘口核验：", "Book verified ") + fmt.Sprintf("%dms", *leg.VerifiedAgeMS) + l.text("", " ago")
+	if *leg.VerifiedAgeMS > 2000 {
+		return styles.warning.Render(trim(l.text("核验已过期：", "Verification expired: ")+fmt.Sprintf("%dms", *leg.VerifiedAgeMS), width))
+	}
+	return trim(message, width)
 }
 
 func tickPrecision(tick decimal.Decimal) int32 {
@@ -411,7 +447,7 @@ func (m *model) scrollPane(delta int) {
 	top, bottom := m.paneHeights()
 	if m.bookFocus {
 		leg := m.displayedLeg()
-		last := max(0, max(len(leg.Bids), len(leg.Asks))-max(1, top-5))
+		last := max(0, max(len(leg.Bids), len(leg.Asks))-max(1, top-6))
 		m.bookOffset = min(last, max(0, m.bookOffset+delta))
 	} else {
 		width := max(1, m.width-m.bookWidth()-3)

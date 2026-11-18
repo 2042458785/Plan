@@ -117,6 +117,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					switch key {
 					case "p", "P", "r", "R", "q", "Q":
 						return m, m.dashboardKey(msg)
+					case "a", "A", "b", "B":
+						m.closeCatalog()
+						return m, m.dashboardKey(msg)
 					}
 				}
 			}
@@ -134,6 +137,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *model) refresh(now time.Time) tea.Cmd {
+	if !m.value.CooldownUntil.IsZero() && m.value.Phase == "COOLDOWN" {
+		m.frameValid = false
+	}
 	if m.pending != nil {
 		value := *m.pending
 		value.Logs = recentActions(value.Logs)

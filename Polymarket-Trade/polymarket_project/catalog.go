@@ -271,7 +271,9 @@ func (m *model) browseRows(width, limit int) []string {
 	l, c := m.form.language, m.catalog
 	var rows []string
 	if m.session != nil {
-		rows = append(rows, styles.title.Render(l.text("策略 A/B  [A/B] 选腿", "STRATEGY A/B  [A/B] View leg")))
+		mode := modes[m.form.mode]
+		rows = append(rows, l.text("模式：", "Mode: ")+l.text(mode.zh, mode.en))
+		rows = append(rows, styles.title.Render(l.text("运行策略 A/B  [A/B] 查看", "ACTIVE STRATEGY A/B  [A/B] View")))
 		for i := range 2 {
 			leg := m.leg(i)
 			name := leg.Slug
@@ -288,11 +290,12 @@ func (m *model) browseRows(width, limit int) []string {
 			}
 			rows = append(rows, line)
 		}
+		rows = append(rows, l.text("更换交易对：退出后重新设置", "Change pair: quit and set up again"))
 		if trade := m.latestTradeLine(width); trade != "" {
 			rows = append(rows, trade)
 		}
 		if !m.catalogActive {
-			rows = append(rows, l.text("[Ctrl+F] 搜索", "[Ctrl+F] Search"))
+			rows = append(rows, l.text("[Ctrl+F] 搜索只读盘口", "[Ctrl+F] Search read-only books"))
 		}
 	}
 	if c == nil || len(c.events) == 0 {
