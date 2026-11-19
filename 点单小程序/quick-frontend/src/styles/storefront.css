@@ -20,11 +20,11 @@
 /* 购物袋、预约和顾客账号 */
 .s-sheet { min-width: 0; overflow-x: hidden; }
 .s-sheet .sheet-heading h2:focus { outline: none; }
-.checkout-back { display: inline-flex; padding: 8px 0; min-height: 40px; color: #625333; text-align: left; }
+.checkout-back { display: inline-flex; align-items: center; padding: 8px 0; min-height: 40px; color: var(--muted); text-align: left; }
 .checkout-information > .checkout-back { margin-bottom: 10px; }
 .checkout-account, .account-identity {
   display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
-  background: #f3eddf; padding: 15px; margin-bottom: 18px;
+  background: var(--panel-tint); border-radius: 12px; padding: 15px; margin-bottom: 18px;
 }
 .checkout-account strong, .checkout-account span, .account-identity span, .account-identity strong { display: block; }
 .checkout-account span, .account-identity span { color: #6f5b3a; margin-top: 5px; font-size: 12px; }
@@ -36,11 +36,11 @@
 .checkout-information .fulfillment-options label { flex: 1; margin: 0; min-width: 0; position: relative; }
 .checkout-information .fulfillment-options input { position: absolute; opacity: 0; width: 1px; height: 1px; }
 .checkout-information .fulfillment-options label > span {
-  color: #52462f; min-height: 46px; display: flex; align-items: center; justify-content: center; gap: 5px;
-  text-align: center; background: #faf7ee; border: 1px solid #dfd4bd; padding: 6px; font-size: 13px; cursor: pointer;
+  color: var(--ink); min-height: 46px; display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 2px 5px;
+  text-align: center; background: var(--panel-tint); border: 1px solid var(--line); padding: 6px; font-size: 14px; cursor: pointer;
 }
-.fulfillment-options input:checked + span { border-color: #78633e; background: #eee6d3; }
-.fulfillment-options input:focus-visible + span { outline: 2px solid #78633e; outline-offset: 2px; }
+.fulfillment-options input:checked + span { border-color: var(--control-olive); background: var(--control-selected); }
+.fulfillment-options input:focus-visible + span { outline: 2px solid var(--control-olive); outline-offset: 2px; }
 .fulfillment-options small { white-space: nowrap; font-size: 11px; }
 .checkout-fields.checkout-fields-single { grid-template-columns: minmax(0, 1fr); }
 .boutique .checkout-wechat-hint { display: block; margin: 7px 0 0; color: #6f624b; font-size: 12px; line-height: 1.55; }
@@ -51,9 +51,9 @@
 .legacy-saved button { display: flex; width: 100%; align-items: center; gap: 12px; padding: 9px 0; text-align: left; }
 .legacy-saved img { width: 44px; height: 52px; object-fit: cover; }
 .legacy-saved small { display: block; color: #6f5b3a; margin-top: 4px; }
-.account-tabs { display: flex; gap: 10px; margin-bottom: 15px; }
-.account-tabs button { padding: 8px 17px; min-height: 44px; border: 1px solid #e3d7bf; color: #53462f; }
-.account-tabs button[aria-pressed="true"] { background: #eeeadc; border-color: #8b7957; }
+.account-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-bottom: 15px; }
+.account-tabs button { padding: 8px 12px; min-height: 44px; border: 1px solid var(--line); color: var(--ink); }
+.account-tabs button[aria-pressed="true"] { background: var(--control-selected); border-color: var(--control-olive); }
 .account-form { display: grid; gap: 13px; }
 .account-form label { display: block; color: #544731; font-size: 13px; }
 .account-form label small { color: #685c45; }
@@ -112,16 +112,16 @@
 .pickup-options legend { padding: 0; margin: 0 0 8px; font-size: 13px; }
 .checkout-information .pickup-options label { position: relative; margin: 0; cursor: pointer; }
 .boutique .pickup-options label > span {
-  min-height: 44px; display: flex; align-items: center; gap: 9px; border: 1px solid #e7ddca; border-radius: 11px;
-  padding: 8px 12px; color: #4f4530; background: #fcfaf4; font-size: 13px; letter-spacing: normal;
+  min-height: 46px; display: flex; align-items: center; gap: 10px; border: 1px solid var(--line); border-radius: 11px;
+  padding: 8px 12px; color: var(--ink); background: var(--panel-tint); font-size: 14px; letter-spacing: normal;
 }
-.pickup-options label > span::before { content: ''; width: 14px; height: 14px; border-radius: 50%; border: 1px solid #8c7b5c; flex: 0 0 auto; }
-.pickup-options input:checked + span { border-color: #897551; background: #f0e8d6; }
-.pickup-options input:checked + span::before { background: #685834; box-shadow: inset 0 0 0 3px #f0e8d6; }
+.pickup-options label > span::before { content: ''; width: 15px; height: 15px; border-radius: 50%; border: 1px solid var(--control-olive); flex: 0 0 auto; }
+.pickup-options input:checked + span { border-color: var(--control-olive); background: var(--control-selected); }
+.pickup-options input:checked + span::before { background: var(--control-olive); box-shadow: inset 0 0 0 3px var(--control-selected); }
 
 .bag-check { display: inline-flex; align-items: center; position: relative; min-width: 30px; min-height: 44px; cursor: pointer; }
-.bag-check > span { display: grid; place-items: center; width: 20px; height: 20px; border: 1px solid #8b7b5d; border-radius: 50%; color: white; flex: 0 0 auto; }
-.bag-check input:checked + span, .bag-check input:indeterminate + span { background: #55523b; border-color: #55523b; }
+.bag-check > span { display: grid; place-items: center; width: 20px; height: 20px; border: 1px solid var(--control-olive); border-radius: 50%; color: white; flex: 0 0 auto; }
+.bag-check input:checked + span, .bag-check input:indeterminate + span { background: var(--control-olive); border-color: var(--control-olive); }
 .bag-check input:checked + span::after { content: ''; width: 5px; height: 9px; border: solid white; border-width: 0 2px 2px 0; transform: translateY(-1px) rotate(45deg); }
 .bag-check input:indeterminate + span::after { content: ''; width: 8px; height: 2px; border-radius: 1px; background: white; }
 .bag-check input:disabled + span { opacity: .45; }
@@ -133,9 +133,9 @@
 }
 .boutique .s-bag-line {
   display: grid; grid-template-columns: auto clamp(72px, 20vw, 104px) minmax(0, 1fr); align-items: center; gap: 10px;
-  margin: 0 0 10px; padding: 10px; border: 1px solid #ebe3d6; border-radius: 16px; background: #fcfaf4;
+  margin: 0 0 10px; padding: 10px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel-tint);
 }
-.boutique .s-bag-line.is-checked { border-color: #b7a584; background: #f8f3e8; }
+.boutique .s-bag-line.is-checked { border-color: #b3bba6; background: #f2f3ea; }
 .boutique .bag-line-image { width: 100%; height: auto; aspect-ratio: 4 / 5; border-radius: 10px; }
 .boutique .bag-line-description { padding: 0; }
 .bag-check-all { gap: 7px; font-size: 13px; color: #4e4432; white-space: nowrap; }
@@ -181,7 +181,7 @@
   padding: 6px 10px; border: 1px solid #e2d8c7; border-radius: 12px; color: #584c36; font-size: 13px;
   text-align: left; overflow-wrap: anywhere;
 }
-.boutique .color-options button.selected { border-color: #817251; background: #f1e9d7; }
+.boutique .color-options button.selected { border-color: var(--control-olive); background: var(--control-selected); }
 .boutique .color-options i { flex: 0 0 16px; width: 16px; height: 16px; }
 @media (min-width: 761px) {
   .detail-gallery { height: min(90dvh, 740px); }
@@ -219,11 +219,14 @@
 
 /* Shared storefront controls and motion. */
 .boutique {
-  --ink: #282c23;
-  --muted: #625e50;
+  --ink: #2b3428;
+  --muted: #5e6053;
   --paper: #faf8f2;
-  --line: #ded8ca;
+  --line: #dedbd0;
   --warm: #f0ece1;
+  --panel-tint: #f8f7f2;
+  --control-olive: #56654a;
+  --control-selected: #e8ebdf;
   --motion-ease: cubic-bezier(.22, .75, .25, 1);
   background: var(--paper);
 }
@@ -249,10 +252,31 @@
 .boutique .sheet-heading h2, .boutique .detail-title h2 {
   font-size: clamp(22px, 4vw, 35px); line-height: 1.32; letter-spacing: .015em; overflow-wrap: anywhere;
 }
-.boutique .sheet-heading { padding-bottom: 22px; margin-bottom: 22px; }
+.boutique .sheet-heading { padding-bottom: 18px; margin-bottom: 18px; }
+.boutique .sheet-heading h2 { margin: 0; padding-right: 24px; }
+.boutique .sheet-heading h2 > span, .boutique .sheet-heading > p { color: var(--muted); }
+.boutique .sheet-heading > p { margin-top: 8px; font-size: 13px; line-height: 1.55; letter-spacing: 0; }
 .boutique .sheet-close {
   background: #fffdf6; color: #353b2d; border: 1px solid #e2dccf; border-radius: 50%;
 }
+.boutique .detail-information > .s-eyebrow { color: var(--muted); font-size: 12px; letter-spacing: .06em; overflow-wrap: anywhere; }
+.boutique .detail-title { margin-top: 9px; }
+.boutique .detail-title .icon-button { display: grid; place-items: center; width: 44px; height: 44px; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 50%; }
+.boutique .detail-title .icon-button.saved { border-color: var(--control-olive); background: var(--control-selected); }
+.boutique .detail-price { margin: 19px 0; padding-bottom: 18px; font-size: 24px; font-variant-numeric: tabular-nums; }
+.boutique .detail-assurance { color: var(--muted); font-size: 12px; }
+.boutique .detail-quantity { flex-wrap: wrap; gap: 5px 12px; }
+.boutique .detail-quantity > small { color: var(--muted); font-size: 12px; }
+.boutique .s-stepper button:focus-visible { outline-offset: -3px; }
+.boutique .s-stepper > span { color: var(--ink); font-size: 13px; font-variant-numeric: tabular-nums; }
+.boutique .variant-options button.selected { border-color: var(--control-olive); background: var(--control-selected); }
+.boutique .bag-line-description :is(h3, strong) { font-size: 14px; line-height: 1.4; }
+.boutique .bag-line-description :is(small, p), .boutique .remove-line { color: var(--muted); font-size: 12px; }
+.boutique .bag-subtotal { font-size: 14px; }
+.boutique .bag-subtotal strong { font-size: 23px; font-variant-numeric: tabular-nums; }
+.boutique .bag-subtotal small, .boutique .no-charge-note, .boutique .consent-checkbox { color: var(--muted); font-size: 12px; }
+.boutique .checkout-summary { border-color: var(--line); background: var(--panel-tint); }
+.boutique .checkout-summary small { color: var(--muted); }
 .boutique .checkout-information input:not([type="radio"]), .boutique .checkout-information textarea,
 .boutique .account-form input, .boutique .s-search-form input {
   min-height: 48px; font-size: 16px; border-color: #d8d0bd; color: #35362c;
@@ -268,6 +292,13 @@
 .boutique .detail-accordions p { color: #5d584a; font-size: 14px; }
 .boutique .detail-description { color: #5e5b4f; font-size: 14px; }
 .boutique .success-title { font-size: clamp(22px, 4vw, 32px); letter-spacing: .015em; }
+.boutique .reservation-id, .boutique .pickup-info { border: 1px solid var(--line); border-radius: 12px; background: var(--panel-tint); }
+.boutique .reservation-id > span, .boutique .success-subtitle, .boutique .pickup-info :is(strong,p) { color: var(--muted); font-size: 13px; }
+.boutique .reservation-steps > span, .boutique .success-items p { color: var(--muted); font-size: 12px; }
+.boutique .reservation-steps > span > i { color: var(--muted); }
+.boutique .reservation-steps > span.done > i { color: #fff; border-color: var(--control-olive); background: var(--control-olive); }
+.boutique .success-items img { border-radius: 7px; }
+.boutique .success-items :is(h3, span) { font-size: 13px; }
 .boutique .bag-count, .boutique .quick-bag-count { font-variant-numeric: tabular-nums; }
 .boutique .veil-enter-active, .boutique .veil-leave-active { transition: opacity .19s ease; }
 .boutique .veil-enter-active .s-sheet, .boutique .veil-leave-active .s-sheet { transition: transform .29s var(--motion-ease); }
@@ -285,6 +316,9 @@
   .boutique .veil-enter-from .s-sheet, .boutique .veil-leave-to .s-sheet { transform: translateY(13px); }
   .boutique .s-bag-line { min-width: 0; }
   .boutique .s-sheet:not(.s-product-sheet) { padding-inline: clamp(15px, 5vw, 30px); }
+  .boutique .detail-information { padding-inline: clamp(16px, 5vw, 29px); }
+  .boutique .bag-line-actions { column-gap: 4px; margin-top: 6px; }
+  .boutique .bag-line-description > small { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .boutique .s-loading > span, .boutique .s-loading > span::after { animation: none; }
