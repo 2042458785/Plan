@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 type catalogMarket struct {
@@ -273,24 +274,23 @@ func (m *model) browseRows(width, limit int) []string {
 	if m.session != nil {
 		mode := modes[m.form.mode]
 		rows = append(rows, l.text("模式：", "Mode: ")+l.text(mode.zh, mode.en))
-		rows = append(rows, styles.title.Render(l.text("运行策略 A/B  [A/B] 查看", "ACTIVE STRATEGY A/B  [A/B] View")))
-		for i := range 2 {
-			leg := m.leg(i)
-			name := leg.Slug
-			if name == "" {
-				name = []string{m.form.a, m.form.b}[i]
+		if m.form.mode == liveScan {
+			quotes := fmt.Sprintf(l.text("已扫描 %d · 可报价 %d", "Scanned %d · Quoted %d"), m.value.ScanMarkets, m.value.ScanEligible)
+			executable := fmt.Sprintf(l.text("可执行 %d", "Executable %d"), m.value.ScanProfitable)
+			if line := quotes + " · " + executable; ansi.StringWidth(line) <= width {
+				rows = append(rows, line)
+			} else {
+				rows = append(rows, quotes, executable)
 			}
-			side := l.yesNo(leg.Outcome == "Yes")
-			if leg.Outcome == "" {
-				side = "–"
+			if len(m.value.Snapshot.Legs) == 2 {
+				rows = append(rows, styles.title.Render(l.text("当前盘口 [A/B] 查看", "CURRENT BOOKS [A/B] View")))
+				rows = append(rows, m.strategyLegRows(width, [2]string{})...)
 			}
-			line := fmt.Sprintf("  %c %s  %s", 'A'+i, side, name)
-			if m.preview == nil && m.bookLeg == i {
-				line = styles.title.Render("> " + trim(line[2:], width-2))
-			}
-			rows = append(rows, line)
+		} else {
+			rows = append(rows, styles.title.Render(l.text("运行策略 A/B  [A/B] 查看", "ACTIVE STRATEGY A/B  [A/B] View")))
+			rows = append(rows, m.strategyLegRows(width, [2]string{m.form.a, m.form.b})...)
+			rows = append(rows, l.text("更换交易对：退出后重新设置", "Change pair: quit and set up again"))
 		}
-		rows = append(rows, l.text("更换交易对：退出后重新设置", "Change pair: quit and set up again"))
 		if trade := m.latestTradeLine(width); trade != "" {
 			rows = append(rows, trade)
 		}
@@ -311,6 +311,28 @@ func (m *model) browseRows(width, limit int) []string {
 		}
 	}
 	return append(rows, choiceRows(labels, c.market, limit-len(rows), width)...)
+}
+
+func (m *model) strategyLegRows(width int, fallback [2]string) []string {
+	l := m.form.language
+	var rows []string
+	for i := range fallback {
+		leg := m.leg(i)
+		name := leg.Slug
+		if name == "" {
+			name = fallback[i]
+		}
+		side := l.yesNo(leg.Outcome == "Yes")
+		if leg.Outcome == "" {
+			side = "–"
+		}
+		line := fmt.Sprintf("  %c %s  %s", 'A'+i, side, name)
+		if m.preview == nil && m.bookLeg == i {
+			line = styles.title.Render("> " + trim(line[2:], width-2))
+		}
+		rows = append(rows, line)
+	}
+	return rows
 }
 
 func choiceRows(values []string, selected, limit, width int) []string {

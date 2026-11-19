@@ -28,6 +28,29 @@ func TestSetupUsesEnteredBalanceAndDemoSettings(t *testing.T) {
 	}
 }
 
+func TestAutoScanNeedsOnlyBalanceAndShares(t *testing.T) {
+	form := newSetup()
+	form.changeChoice(-1)
+	if form.mode != liveScan || !slices.Equal(form.fields(), []fieldID{fieldMode, fieldBalance, fieldShares}) {
+		t.Fatalf("scan setup mode=%v fields=%v", form.mode, form.fields())
+	}
+	form.balance, form.shares = "50", "20"
+	form.a, form.b = "old-setting-a", "old-setting-b"
+	params, err := form.params()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(params.args, []string{"--scan", "--scan-shares", "20"}) || !params.config.AutoScan ||
+		!params.config.Reviewed || params.config.ObserveOnly || params.config.PayoutFloor.String() != "1" ||
+		params.config.Balance.String() != "50" || params.config.Shares.String() != "20" {
+		t.Fatalf("unexpected scan session: %+v", params)
+	}
+	form.changeChoice(1)
+	if form.mode != demo {
+		t.Fatal("mode navigation did not wrap back to the default demo")
+	}
+}
+
 func TestLiveSetupRequiresReviewBeforePaper(t *testing.T) {
 	form := newSetup()
 	form.mode, form.a, form.b, form.yesA = liveObserve, "market-a", "market-b", true

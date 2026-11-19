@@ -193,6 +193,7 @@ func (m *model) dashboardHeader() string {
 	mode := [...]string{
 		l.text("演示", "DEMO"), l.text("超时演示", "TIMEOUT DEMO"),
 		l.text("只观察", "WATCH ONLY"), l.text("真实模拟", "LIVE PAPER"),
+		l.text("扫描模拟", "SCAN PAPER"),
 	}[m.form.mode]
 	line := "[" + mode + "] " + phase + " | " + mcp + " | " + ws
 	for _, item := range []string{
@@ -301,7 +302,7 @@ func actionStyle(entry string) (lipgloss.Style, bool) {
 		strings.HasPrefix(message, "[B REJECTED]"), strings.HasPrefix(message, "[B UNFILLED]"),
 		strings.HasPrefix(message, "[B UNCONFIRMED]"):
 		return styles.warning, true
-	case strings.HasPrefix(message, "[A FILL]"), strings.HasPrefix(message, "[B FILL]"):
+	case strings.HasPrefix(message, "[A FILL]"), strings.HasPrefix(message, "[B FILL]"), strings.HasPrefix(message, "[MERGED]"):
 		return styles.buy, true
 	case strings.HasPrefix(message, "[SIGNAL]"), strings.HasPrefix(message, "[SETTLED]"),
 		strings.HasPrefix(message, "New signals paused="), message == "MCP reconnect requested":

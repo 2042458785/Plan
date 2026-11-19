@@ -21,6 +21,7 @@ const (
 	demoTimeout
 	liveObserve
 	livePaper
+	liveScan
 )
 
 var modes = [...]struct {
@@ -39,6 +40,9 @@ var modes = [...]struct {
 	{"真实盘口模拟", "Simulate on live books",
 		"用真实盘口模拟成交，使用虚拟资金。先核对结算规则，再填每对最低兑付。",
 		"Simulate fills against live books with virtual funds. Review the rules and enter the minimum payout per pair."},
+	{"自动扫描套利（模拟）", "Auto scan (paper)",
+		"用虚拟资金扫描真实盘口。买齐同一市场的是和否后模拟合并，每对收回 $1。",
+		"Scan live books with virtual funds. Simulate merging equal Yes and No positions in one market for $1 per pair."},
 }
 
 type fieldID int
@@ -72,7 +76,7 @@ type setup struct {
 func newSetup() setup { return setup{balance: "10000", shares: "5"} }
 
 func (s setup) fields() []fieldID {
-	if s.mode == demo || s.mode == demoTimeout {
+	if s.mode == demo || s.mode == demoTimeout || s.mode == liveScan {
 		return []fieldID{fieldMode, fieldBalance, fieldShares}
 	}
 	fields := []fieldID{fieldMode, fieldA, fieldOutcomeA, fieldB, fieldOutcomeB, fieldBalance, fieldShares}
@@ -204,6 +208,10 @@ func (s setup) params() (sessionParams, error) {
 	}
 
 	cfg := taker.Config{Balance: balance, Shares: shares, MaxAge: 2 * time.Second, HedgeTimeout: 300 * time.Millisecond}
+	if s.mode == liveScan {
+		cfg.AutoScan, cfg.Reviewed, cfg.PayoutFloor = true, true, decimal.NewFromInt(1)
+		return sessionParams{args: []string{"--scan", "--scan-shares", shares.String()}, config: cfg}, nil
+	}
 	a, b, outcomeA, outcomeB := s.a, s.b, outcome(s.yesA), outcome(s.yesB)
 	var flags []string
 	switch s.mode {

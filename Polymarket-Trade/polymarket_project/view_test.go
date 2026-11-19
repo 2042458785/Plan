@@ -42,11 +42,33 @@ func TestDashboardDistinguishesObservationFromPaper(t *testing.T) {
 	for _, test := range []struct {
 		mode runMode
 		want string
-	}{{liveObserve, "只观察"}, {livePaper, "真实模拟"}, {demo, "演示"}} {
+	}{{liveObserve, "只观察"}, {livePaper, "真实模拟"}, {liveScan, "扫描模拟"}, {demo, "演示"}} {
 		m.form.mode = test.mode
 		if line := ansi.Strip(m.dashboardHeader()); !strings.Contains(line, "["+test.want+"]") {
 			t.Fatalf("active mode missing: %s", line)
 		}
+	}
+}
+
+func TestAutoScanShowsCountersAndOnlyTheSelectedMarket(t *testing.T) {
+	m := model{width: 120, height: 24, languageChosen: true, session: &session{}, form: newSetup()}
+	m.form.mode, m.form.a, m.form.b = liveScan, "old-market-a", "old-market-b"
+	m.value = taker.View{ScanMarkets: 24, ScanEligible: 16, ScanProfitable: 1}
+	rows := ansi.Strip(strings.Join(m.browseRows(100, 20), "\n"))
+	if !strings.Contains(rows, "已扫描 24 · 可报价 16 · 可执行 1") || strings.Contains(rows, "old-market") || strings.Contains(rows, "退出后重新设置") {
+		t.Fatalf("misleading scan panel: %s", rows)
+	}
+	if narrow := strings.Join(m.browseRows(23, 20), "\n"); !strings.Contains(narrow, "可报价 16\n可执行 1") {
+		t.Fatalf("narrow scan panel hides actionable count: %s", narrow)
+	}
+	m.value.Snapshot.Legs = []papermcp.Leg{{Slug: "selected-market", Outcome: "Yes"}, {Slug: "selected-market", Outcome: "No"}}
+	rows = ansi.Strip(strings.Join(m.browseRows(100, 20), "\n"))
+	if !strings.Contains(rows, "A 是  selected-market") || !strings.Contains(rows, "B 否  selected-market") {
+		t.Fatalf("selected market is missing: %s", rows)
+	}
+	entry := "20:00:00 [MERGED] shares=5 realized=0.05"
+	if actions := recentActions([]string{entry}); len(actions) != 1 || !strings.Contains(chinese.diagnostic(actions[0]), "[模拟合并]") {
+		t.Fatalf("missing merge event: %v", actions)
 	}
 }
 
