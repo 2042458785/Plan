@@ -224,9 +224,7 @@ func checkFill(request papermcp.FillRequest, leg papermcp.Leg, result papermcp.F
 		return Sweep{}, errors.New("missing current execution book")
 	}
 	current := *result.ExecutionBook
-	if leg.Token != request.Token || current.Token != request.Token || current.RulesFingerprint != leg.RulesFingerprint ||
-		!current.Tick.Equal(leg.Tick) || !current.Minimum.Equal(leg.Minimum) ||
-		current.Rate == nil || leg.Rate == nil || !current.Rate.Equal(*leg.Rate) {
+	if leg.Token != request.Token || !sameTradingParameters(current, leg) {
 		return Sweep{}, errors.New("execution market metadata changed")
 	}
 	if !current.Accepting || !current.BookReady || current.VerifiedAgeMS == nil ||

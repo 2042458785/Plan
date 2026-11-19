@@ -238,7 +238,7 @@ func TestHedgeCooldownBlocksRepeatedEntryAndRetryUsesNewID(t *testing.T) {
 	}}
 	position := Position{Tokens: [2]string{"a", "b"}, Shares: d("5"), Cost: a.Cost()}
 	for _, attempt := range []uint64{1, 2} {
-		if _, err := executeHedge(context.Background(), io, cfg, 1, attempt, position); err != nil {
+		if _, err := executeHedge(context.Background(), io, cfg, 1, attempt, position, ""); err != nil {
 			t.Fatal(err)
 		}
 	}

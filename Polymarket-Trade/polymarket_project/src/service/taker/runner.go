@@ -32,26 +32,30 @@ type Config struct {
 	HedgeTimeout time.Duration
 	Reviewed     bool
 	ObserveOnly  bool
+	AutoScan     bool
 }
 
 type View struct {
-	Quote         *Quote
-	StaleRejected int
-	MCP           papermcp.Status
-	Snapshot      papermcp.Snapshot
-	Ledger        Ledger
-	Phase         string
-	Paused        bool
-	CooldownUntil time.Time
-	Sync          time.Duration
-	Reason        string
-	LocalTS       bool
-	Checked       int
-	Eligible      int
-	Profitable    int
-	TotalRTT      time.Duration
-	MaxRTT        time.Duration
-	Logs          []string
+	Quote          *Quote
+	StaleRejected  int
+	MCP            papermcp.Status
+	Snapshot       papermcp.Snapshot
+	Ledger         Ledger
+	Phase          string
+	Paused         bool
+	CooldownUntil  time.Time
+	Sync           time.Duration
+	Reason         string
+	LocalTS        bool
+	Checked        int
+	Eligible       int
+	Profitable     int
+	ScanMarkets    int
+	ScanEligible   int
+	ScanProfitable int
+	TotalRTT       time.Duration
+	MaxRTT         time.Duration
+	Logs           []string
 }
 
 type Command int
@@ -82,6 +86,7 @@ type event struct {
 	sweep    Sweep
 	finished time.Time
 	err      error
+	scan     bool
 }
 
 type runState struct {
@@ -94,6 +99,8 @@ type runState struct {
 	timer           *time.Timer
 	cancelB         context.CancelFunc
 	lastSnapshot    string
+	scanAttempts    map[string]string
+	scanSpent       map[string]uint64
 	lastSignal      time.Time
 	lastPollError   string
 	lastMCPError    string
@@ -117,6 +124,11 @@ func Run(ctx context.Context, io MarketIO, cfg Config, controls <-chan Command, 
 	defer ticker.Stop()
 	events := make(chan event, 8)
 	state := runState{View: View{Phase: idle, Ledger: Ledger{Cash: cfg.Balance}}}
+	if cfg.AutoScan {
+		cfg.PayoutFloor = one
+		state.scanAttempts = make(map[string]string)
+		state.scanSpent = make(map[string]uint64)
+	}
 	defer state.clearDeadline()
 	send := func(result event) {
 		select {
@@ -177,6 +189,7 @@ func Run(ctx context.Context, io MarketIO, cfg Config, controls <-chan Command, 
 			if status.Session != state.MCP.Session || !status.Ready {
 				state.Snapshot = papermcp.Snapshot{}
 				state.Quote = nil
+				state.ScanMarkets, state.ScanEligible, state.ScanProfitable = 0, 0, 0
 				if state.Phase != unknown {
 					state.Reason = "waiting for new session"
 				}
@@ -185,11 +198,19 @@ func Run(ctx context.Context, io MarketIO, cfg Config, controls <-chan Command, 
 			state.MCP = status
 			if status.Ready && !state.polling {
 				state.polling = true
+				pinned := state.pinnedSlug()
+				scan := cfg.AutoScan && pinned == ""
 				go func() {
 					call, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 					defer cancel()
-					s, err := io.Snapshot(call)
-					send(event{kind: "snapshot", snapshot: s, finished: time.Now(), err: err})
+					var s papermcp.Snapshot
+					var err error
+					if scan {
+						s, err = readScan(call, io)
+					} else {
+						s, err = readPair(call, io, pinned)
+					}
+					send(event{kind: "snapshot", snapshot: s, finished: time.Now(), err: err, scan: scan})
 				}()
 			}
 		case result := <-events:
@@ -198,6 +219,9 @@ func Run(ctx context.Context, io MarketIO, cfg Config, controls <-chan Command, 
 				if result.err != nil {
 					state.Snapshot = papermcp.Snapshot{}
 					state.Quote = nil
+					if result.scan {
+						state.ScanMarkets, state.ScanEligible, state.ScanProfitable = 0, 0, 0
+					}
 					if state.Phase != unknown {
 						state.Reason = "snapshot unavailable"
 					}
@@ -215,6 +239,9 @@ func Run(ctx context.Context, io MarketIO, cfg Config, controls <-chan Command, 
 				// A validated receipt remains a fill even if the connection changes
 				// before this event is handled. Discarding it would lose inventory.
 				state.onExecution(ctx, io, cfg, result, send)
+				if cfg.AutoScan && state.pinnedSlug() == "" {
+					setRecoveryMarket(io, "")
+				}
 			}
 		}
 		publish()
@@ -223,13 +250,23 @@ func Run(ctx context.Context, io MarketIO, cfg Config, controls <-chan Command, 
 
 func (s *runState) onSnapshot(ctx context.Context, io MarketIO, cfg Config, result event, send func(event)) {
 	snapshot := result.snapshot
+	now := time.Now()
+	var scan scanSelection
+	if result.scan {
+		scan = selectCompleteSet(snapshot, cfg.Shares, s.Ledger.Cash, now, cfg.MaxAge, s.scanAttempts, s.scanSpent)
+		s.ScanMarkets, s.ScanEligible, s.ScanProfitable = scan.markets, scan.eligible, scan.profitable
+		snapshot.Legs = scan.best.legs
+		if snapshot.Legs == nil {
+			snapshot.Legs = scan.display.legs
+		}
+	}
 	s.Snapshot = snapshot
 	s.Quote = nil
 	if snapshot.FeedError != "" && snapshot.FeedError != s.lastFeedError {
 		s.log("WS: DOWN %s", snapshot.FeedError)
 	}
 	s.lastFeedError = snapshot.FeedError
-	if cfg.Reviewed && len(snapshot.Legs) == 2 {
+	if cfg.Reviewed && !cfg.AutoScan && len(snapshot.Legs) == 2 {
 		rules := [2]string{snapshot.Legs[0].RulesFingerprint, snapshot.Legs[1].RulesFingerprint}
 		if s.rules == [2]string{} {
 			s.rules = rules
@@ -238,8 +275,10 @@ func (s *runState) onSnapshot(ctx context.Context, io MarketIO, cfg Config, resu
 			s.log("Market rules changed; new signals paused")
 		}
 	}
-	if pnl, ok := s.Ledger.settle(snapshot); ok {
-		s.log("[SETTLED] pair realized %s", pnl.StringFixed(5))
+	if !cfg.AutoScan {
+		if pnl, ok := s.Ledger.settle(snapshot); ok {
+			s.log("[SETTLED] pair realized %s", pnl.StringFixed(5))
+		}
 	}
 	s.Checked++
 	rtt := result.finished.Sub(snapshot.RequestedAt)
@@ -247,7 +286,23 @@ func (s *runState) onSnapshot(ctx context.Context, io MarketIO, cfg Config, resu
 		s.TotalRTT += rtt
 		s.MaxRTT = max(s.MaxRTT, rtt)
 	}
-	now := time.Now()
+	if result.scan && s.Phase == cooldown && !now.Before(s.CooldownUntil) {
+		s.Phase, s.CooldownUntil = idle, time.Time{}
+	}
+	if result.scan && len(snapshot.Legs) == 0 {
+		s.LocalTS, s.Sync = false, 0
+		switch {
+		case s.Phase == cooldown:
+			s.Reason = "cooldown after hedge"
+		case s.Paused:
+			s.Reason = "new signals paused"
+		case scan.markets == 0 || !snapshot.WS:
+			s.Reason = "waiting for scan markets"
+		default:
+			s.Reason = "no complete set meets quote checks"
+		}
+		return
+	}
 	skew, err := Sync(snapshot)
 	s.Sync = skew
 	previousLocalTS := s.LocalTS
@@ -307,6 +362,11 @@ func (s *runState) onSnapshot(ctx context.Context, io MarketIO, cfg Config, resu
 		s.Reason = "waiting for outstanding execution"
 		return
 	}
+	if cfg.AutoScan && !result.scan {
+		// A pinned request can return after the last leg completed. It updates
+		// the display only; the next universe scan must nominate any new order.
+		return
+	}
 	if s.Ledger.Paired.Shares.IsPositive() {
 		s.Reason = "paired position awaiting settlement"
 		return
@@ -315,10 +375,20 @@ func (s *runState) onSnapshot(ctx context.Context, io MarketIO, cfg Config, resu
 		s.Reason = "observe only: verify settlement rules before simulating"
 		return
 	}
-	quote, err := CalculateVWAP(snapshot, cfg.Shares, cfg.PayoutFloor, s.Ledger.Cash, now, cfg.MaxAge)
-	if err != nil {
-		s.Reason = err.Error()
-		return
+	var quote Quote
+	if result.scan {
+		if scan.best.legs == nil {
+			s.Quote = &scan.display.quote
+			s.Reason = "no executable complete-set opportunity"
+			return
+		}
+		quote = scan.best.quote
+	} else {
+		quote, err = CalculateVWAP(snapshot, cfg.Shares, cfg.PayoutFloor, s.Ledger.Cash, now, cfg.MaxAge)
+		if err != nil {
+			s.Reason = err.Error()
+			return
+		}
 	}
 	s.Quote = &quote
 	if !quote.NetFloor.IsPositive() {
@@ -341,7 +411,7 @@ func (s *runState) onSnapshot(ctx context.Context, io MarketIO, cfg Config, resu
 			quote.Legs[0].VWAP().String(), quote.Legs[1].VWAP().String())
 	}
 	key := snapshot.Generation + "/" + snapshot.ID
-	if cfg.ObserveOnly || s.Paused || s.Phase != idle || !s.Ledger.Paired.Shares.IsZero() || key == s.lastSnapshot {
+	if cfg.ObserveOnly || s.Paused || s.Phase != idle || !s.Ledger.Paired.Shares.IsZero() || (!cfg.AutoScan && key == s.lastSnapshot) {
 		return
 	}
 	s.lastSnapshot = key
@@ -351,19 +421,55 @@ func (s *runState) onSnapshot(ctx context.Context, io MarketIO, cfg Config, resu
 	tokens := [2]string{snapshot.Legs[0].Token, snapshot.Legs[1].Token}
 	// Preserve the target and B price limit across async calls.
 	s.pending = pendingTrade{tokens: tokens, bLimit: quote.Legs[1].Limit(), bLeg: snapshot.Legs[1]}
+	if result.scan {
+		s.pending.slug = snapshot.Legs[0].Slug
+		s.pending.scanSession = snapshot.Session
+		setRecoveryMarket(io, s.pending.slug)
+		if s.scanAttempts == nil {
+			s.scanAttempts = make(map[string]string)
+		}
+		s.scanAttempts[snapshot.Legs[0].ConditionID] = scan.best.key
+	}
+	pending, cash := s.pending, s.Ledger.Cash
 	id := s.orderID
 	go func() {
 		call, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 		defer cancel()
-		sweep, err := execute(call, io, request, snapshot.Legs[0])
+		var sweep Sweep
+		var err error
+		if pending.slug != "" {
+			sweep, err = executeScanA(call, io, cfg, request, snapshot.Legs, pending.bLimit, cash)
+		} else {
+			sweep, err = execute(call, io, request, snapshot.Legs[0])
+		}
 		send(event{kind: "a", id: id, sweep: sweep, err: err})
 	}()
 }
 
 type pendingTrade struct {
-	tokens [2]string
-	bLimit decimal.Decimal
-	bLeg   papermcp.Leg
+	tokens      [2]string
+	bLimit      decimal.Decimal
+	bLeg        papermcp.Leg
+	slug        string
+	scanSession uint64
+}
+
+func setRecoveryMarket(io MarketIO, slug string) {
+	if recovery, ok := io.(interface{ SetRecoveryMarket(string) }); ok {
+		recovery.SetRecoveryMarket(slug)
+	}
+}
+
+func (s *runState) pinnedSlug() string {
+	if s.Ledger.Exposure.Shares.IsPositive() || s.Ledger.Paired.Shares.IsPositive() {
+		return s.pending.slug
+	}
+	switch s.Phase {
+	case pendingA, pendingB, hedging, failed, unknown:
+		return s.pending.slug
+	default:
+		return ""
+	}
 }
 
 func fillRequest(id uint64, suffix string, snapshot papermcp.Snapshot, leg papermcp.Leg, side string, shares, limit decimal.Decimal) papermcp.FillRequest {
@@ -430,6 +536,9 @@ func (s *runState) onExecution(ctx context.Context, io MarketIO, cfg Config, res
 			return
 		}
 		s.Ledger.confirmA(s.pending.tokens, result.sweep)
+		if s.pending.slug != "" && s.scanSpent != nil {
+			s.scanSpent[s.pending.bLeg.ConditionID] = s.pending.scanSession
+		}
 		s.log("[A FILL] shares=%s cost=%s", result.sweep.Shares, result.sweep.Cost())
 		if s.residualBelowMinimum() {
 			s.failHedge(errors.New(residualMinimumReason))
@@ -473,6 +582,9 @@ func (s *runState) onExecution(ctx context.Context, io MarketIO, cfg Config, res
 			s.clearDeadline()
 			s.Phase = idle
 			s.Reason = "paired position awaiting settlement"
+			if cfg.AutoScan && s.mergeScanPosition() {
+				s.Reason = "complete set merged"
+			}
 		} else if s.residualBelowMinimum() {
 			s.failHedge(errors.New(residualMinimumReason))
 		} else if !time.Now().Before(s.deadline) {
@@ -516,6 +628,9 @@ func (s *runState) onExecution(ctx context.Context, io MarketIO, cfg Config, res
 			}
 			s.failHedge(errors.New(reason))
 			return
+		}
+		if cfg.AutoScan {
+			s.mergeScanPosition()
 		}
 		s.Phase, s.CooldownUntil = cooldown, time.Now().Add(hedgeCooldown)
 		s.Reason = "cooldown after hedge"
@@ -565,7 +680,7 @@ func (s *runState) startB(ctx context.Context, io MarketIO, cfg Config, send fun
 }
 
 func executeB(ctx context.Context, io MarketIO, cfg Config, id uint64, target decimal.Decimal, pending pendingTrade) (Sweep, error) {
-	snapshot, err := io.Snapshot(ctx)
+	snapshot, err := readPair(ctx, io, pending.slug)
 	if err != nil {
 		return Sweep{}, err
 	}
@@ -581,9 +696,7 @@ func executeB(ctx context.Context, io MarketIO, cfg Config, id uint64, target de
 		}
 	}
 	leg := snapshot.Legs[1]
-	if pending.bLeg.Rate == nil || leg.Rate == nil || !leg.Rate.Equal(*pending.bLeg.Rate) ||
-		!leg.Tick.Equal(pending.bLeg.Tick) || !leg.Minimum.Equal(pending.bLeg.Minimum) ||
-		leg.RulesFingerprint != pending.bLeg.RulesFingerprint {
+	if !sameTradingParameters(leg, pending.bLeg) {
 		return Sweep{}, errors.New("B market parameters changed after quote")
 	}
 	request := fillRequest(id, "b", snapshot, leg, "buy", target, pending.bLimit)
@@ -593,6 +706,9 @@ func executeB(ctx context.Context, io MarketIO, cfg Config, id uint64, target de
 	}
 	if expected.Notional.LessThan(one) {
 		return Sweep{}, errors.New("available B execution below $1")
+	}
+	if pending.slug != "" && !expected.Shares.Equal(target) {
+		return Sweep{}, ErrDepth
 	}
 	return execute(ctx, io, request, leg)
 }
@@ -606,17 +722,17 @@ func (s *runState) startHedge(ctx context.Context, io MarketIO, cfg Config, send
 	s.Phase = hedging
 	s.hedgeAttempt++
 	id, exposure := s.orderID, s.Ledger.Exposure
-	attempt := s.hedgeAttempt
+	attempt, slug := s.hedgeAttempt, s.pending.slug
 	go func() {
 		call, cancel := context.WithTimeout(ctx, cfg.HedgeTimeout)
 		defer cancel()
-		sweep, err := executeHedge(call, io, cfg, id, attempt, exposure)
+		sweep, err := executeHedge(call, io, cfg, id, attempt, exposure, slug)
 		send(event{kind: "hedge", id: id, sweep: sweep, err: err})
 	}()
 }
 
-func executeHedge(ctx context.Context, io MarketIO, cfg Config, id, attempt uint64, exposure Position) (Sweep, error) {
-	snapshot, err := io.Snapshot(ctx)
+func executeHedge(ctx context.Context, io MarketIO, cfg Config, id, attempt uint64, exposure Position, slug string) (Sweep, error) {
+	snapshot, err := readPair(ctx, io, slug)
 	if err != nil {
 		return Sweep{}, err
 	}

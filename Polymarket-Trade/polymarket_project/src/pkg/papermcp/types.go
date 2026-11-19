@@ -12,21 +12,23 @@ type Level struct {
 }
 
 type Leg struct {
-	BookReady        bool             `json:"book_ready"`
-	VerifiedAgeMS    *int64           `json:"verified_age_ms"`
-	RulesFingerprint string           `json:"rules_fingerprint"`
-	Slug             string           `json:"slug"`
-	Outcome          string           `json:"outcome"`
-	Token            string           `json:"token"`
-	ExchangeMS       *int64           `json:"exchange_ms"`
-	ReceiveAgeMS     *int64           `json:"receive_age_ms"`
-	Tick             decimal.Decimal  `json:"tick_size"`
-	Minimum          decimal.Decimal  `json:"min_order_size"`
-	Rate             *decimal.Decimal `json:"fee_rate"`
-	Accepting        bool             `json:"accepting"`
-	Payout           *decimal.Decimal `json:"payout"`
-	Asks             []Level          `json:"asks"`
-	Bids             []Level          `json:"bids"`
+	BookReady         bool             `json:"book_ready"`
+	VerifiedAgeMS     *int64           `json:"verified_age_ms"`
+	VerificationBatch string           `json:"verification_batch"`
+	RulesFingerprint  string           `json:"rules_fingerprint"`
+	ConditionID       string           `json:"condition_id"`
+	Slug              string           `json:"slug"`
+	Outcome           string           `json:"outcome"`
+	Token             string           `json:"token"`
+	ExchangeMS        *int64           `json:"exchange_ms"`
+	ReceiveAgeMS      *int64           `json:"receive_age_ms"`
+	Tick              decimal.Decimal  `json:"tick_size"`
+	Minimum           decimal.Decimal  `json:"min_order_size"`
+	Rate              *decimal.Decimal `json:"fee_rate"`
+	Accepting         bool             `json:"accepting"`
+	Payout            *decimal.Decimal `json:"payout"`
+	Asks              []Level          `json:"asks"`
+	Bids              []Level          `json:"bids"`
 }
 
 type MarketTrade struct {

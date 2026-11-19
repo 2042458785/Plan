@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,10 +27,11 @@ type Provider struct {
 	path string
 	args []string
 
-	mu      sync.RWMutex
-	client  *mcp.ClientSession
-	status  Status
-	restart chan struct{}
+	mu             sync.RWMutex
+	client         *mcp.ClientSession
+	status         Status
+	restart        chan struct{}
+	recoveryMarket string
 }
 
 func New(path string, args ...string) *Provider {
@@ -40,6 +42,13 @@ func (p *Provider) Status() Status {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.status
+}
+
+// SetRecoveryMarket carries a pinned scan market into a replacement adapter.
+func (p *Provider) SetRecoveryMarket(slug string) {
+	p.mu.Lock()
+	p.recoveryMarket = slug
+	p.mu.Unlock()
 }
 
 func (p *Provider) Reconnect() {
@@ -82,14 +91,22 @@ func (p *Provider) serve(ctx context.Context) bool {
 	childCtx, stopChild := context.WithCancel(ctx)
 	defer stopChild()
 	tail := &stderrTail{}
-	command := exec.CommandContext(childCtx, p.path, p.args...)
+	args := p.args
+	scan := slices.Contains(args, "--scan")
+	p.mu.RLock()
+	recovery := p.recoveryMarket
+	p.mu.RUnlock()
+	if scan && recovery != "" {
+		args = append(slices.Clone(args), "--scan-recovery-market", recovery)
+	}
+	command := exec.CommandContext(childCtx, p.path, args...)
 	command.Stderr = tail
 	transport := &mcp.CommandTransport{Command: command, TerminateDuration: 300 * time.Millisecond}
 	client := mcp.NewClient(&mcp.Implementation{Name: "polymarket-taker-sim", Version: "0.1.0"}, nil)
 	handshake, cancel := context.WithTimeout(ctx, 5*time.Second)
 	session, err := client.Connect(handshake, transport, nil)
 	if err == nil {
-		err = verifyTools(handshake, session)
+		err = verifyTools(handshake, session, scan)
 	}
 	cancel()
 	if err != nil {
@@ -126,7 +143,7 @@ func (p *Provider) serve(ctx context.Context) bool {
 	return manual
 }
 
-func verifyTools(ctx context.Context, session *mcp.ClientSession) error {
+func verifyTools(ctx context.Context, session *mcp.ClientSession, scan bool) error {
 	result, err := session.ListTools(ctx, nil)
 	if err != nil {
 		return err
@@ -137,6 +154,9 @@ func verifyTools(ctx context.Context, session *mcp.ClientSession) error {
 	}
 	if !names["get_pair_snapshot"] || !names["simulate_fill"] || !names["resolve_fill"] {
 		return errors.New("missing paper adapter tools")
+	}
+	if scan && !names["get_scan_snapshot"] {
+		return errors.New("paper adapter does not support market scanning")
 	}
 	return nil
 }
@@ -156,9 +176,21 @@ func (p *Provider) down(err error, tail *stderrTail) {
 }
 
 func (p *Provider) Snapshot(ctx context.Context) (Snapshot, error) {
+	return p.readSnapshot(ctx, "get_pair_snapshot", map[string]any{})
+}
+
+func (p *Provider) SnapshotFor(ctx context.Context, slug string) (Snapshot, error) {
+	return p.readSnapshot(ctx, "get_pair_snapshot", map[string]any{"market_slug": slug})
+}
+
+func (p *Provider) Scan(ctx context.Context) (Snapshot, error) {
+	return p.readSnapshot(ctx, "get_scan_snapshot", map[string]any{})
+}
+
+func (p *Provider) readSnapshot(ctx context.Context, tool string, args map[string]any) (Snapshot, error) {
 	var result Snapshot
 	started := time.Now()
-	session, err := p.call(ctx, 0, "get_pair_snapshot", map[string]any{}, &result)
+	session, err := p.call(ctx, 0, tool, args, &result)
 	result.Session = session
 	result.RequestedAt = started
 	return result, err
