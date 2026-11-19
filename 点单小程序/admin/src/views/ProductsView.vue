@@ -26,7 +26,7 @@
     <section class="atelier-panel">
       <div class="panel-toolbar">
         <h2>{{ activeCategory ? activeCategory.name : '商品目录' }} <small>{{ filtered.length }} 件</small></h2>
-        <el-input v-model="search" prefix-icon="el-icon-search" placeholder="搜索商品名称或分类" clearable />
+        <el-input v-model="search" prefix-icon="el-icon-search" aria-label="搜索商品名称或分类" placeholder="搜索商品名称或分类" clearable />
       </div>
       <div v-loading="loading">
         <ul v-if="filtered.length" class="inventory-list" aria-label="商品目录">
@@ -52,8 +52,8 @@
 
     <el-dialog :title="categoryDraft.id ? '修改分类名称' : '新增分类'" :visible.sync="categoryDialog" width="420px" custom-class="category-editor" append-to-body>
       <el-form label-position="top" @submit.native.prevent="saveCategoryName">
-        <el-form-item label="分类名称" required>
-          <el-input v-model.trim="categoryDraft.name" maxlength="60" placeholder="例如：包包、项链" />
+        <el-form-item label="分类名称" for="category-name" required>
+          <el-input id="category-name" v-model.trim="categoryDraft.name" maxlength="60" placeholder="例如：包包、项链" />
         </el-form-item>
         <div class="dialog-actions">
           <el-button @click="categoryDialog = false">取消</el-button>
