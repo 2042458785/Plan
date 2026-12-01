@@ -121,7 +121,7 @@ func (c *CatalogController) UploadImage(ctx *gin.Context) {
 }
 
 func (c *CatalogController) Image(ctx *gin.Context) {
-	image, err := c.Service.Image(ctx.Request.Context(), ctx.Param("id"))
+	image, err := c.Service.Image(ctx.Request.Context(), ctx.Param("id"), ctx.Query("size") == "card")
 	if err != nil {
 		api.RespondError(ctx, err)
 		return

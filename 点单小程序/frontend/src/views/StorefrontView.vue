@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import Icon from '@/components/Icon.vue'
 import ProductGallery from '@/components/ProductGallery.vue'
-import { productImages } from '@/utils/productImages'
+import { mediaThumbnail, productImages } from '@/utils/productImages'
 import CustomerAccount from '@/components/CustomerAccount.vue'
 import { quickShopURL } from '@/config'
 import {useStorefront} from '@/composables/useStorefront'
@@ -66,7 +66,7 @@ const {categoryInfo,categories,visible,products,settings,loading,error,toast,cat
                 :aria-label="'选择 ' + l.product.name + ' · ' + l.variant + ' · ' + l.color" @change="toggleLine(l)">
               <span aria-hidden="true"></span>
             </label>
-            <button class="bag-line-image" @click="openProduct(l.product, l)"><img :src="(productImages(l.product, l.color)[0] || l.product.image)" :alt="l.product.name"></button>
+            <button class="bag-line-image" @click="openProduct(l.product, l)"><img :src="mediaThumbnail(productImages(l.product, l.color)[0] || l.product.image)" :alt="l.product.name" loading="lazy" decoding="async"></button>
             <div class="bag-line-description">
               <small v-if="l.product.english">{{ l.product.english }}</small>
               <h3>{{ l.product.name }}</h3>
@@ -88,7 +88,7 @@ const {categoryInfo,categories,visible,products,settings,loading,error,toast,cat
           <button class="checkout-back" type="button" :disabled="busy" @click="setCheckout(false)">← {{ directLine ? '返回商品' : '返回购物袋' }}</button>
           <ul v-if="checkoutLines.length" class="checkout-summary" aria-label="本次预约商品">
             <li v-for="line in checkoutLines" :key="line.key">
-              <img :src="(productImages(line.product, line.color)[0] || line.product.image)" alt="">
+              <img :src="mediaThumbnail(productImages(line.product, line.color)[0] || line.product.image)" alt="" loading="lazy" decoding="async">
               <span>{{ line.product.name }}<small>{{ line.variant }} · {{ line.color }} × {{ line.quantity }}</small></span>
               <strong>¥ {{ money(line.quantity * line.product.price) }}</strong>
             </li>

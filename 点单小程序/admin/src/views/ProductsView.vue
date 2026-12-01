@@ -300,12 +300,34 @@ export default {
     async uploadPhotos(photos) {
       for (const photo of photos) {
         if (!photo.file) continue
-        const { url } = await uploadImage(photo.file)
+        const file = await this.optimizePhoto(photo.file)
+        const { url } = await uploadImage(file)
         URL.revokeObjectURL(photo.url)
         photo.url = url
         photo.file = null
       }
       return photos.map(photo => photo.url)
+    },
+    async optimizePhoto(file) {
+      if (file.type === 'image/gif' || file.size < 300 * 1024 || !window.createImageBitmap) return file
+      try {
+        const bitmap = await window.createImageBitmap(file)
+        const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height))
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.max(1, Math.round(bitmap.width * scale))
+        canvas.height = Math.max(1, Math.round(bitmap.height * scale))
+        const context = canvas.getContext('2d')
+        if (!context) return file
+        context.fillStyle = '#fff'
+        context.fillRect(0, 0, canvas.width, canvas.height)
+        context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+        bitmap.close()
+        const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.84))
+        if (!blob || blob.size >= file.size) return file
+        return new File([blob], file.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' })
+      } catch {
+        return file
+      }
     },
     async save() {
       if (this.saving) return
@@ -338,10 +360,18 @@ export default {
         await this.load()
         this.$message.success('商品已保存')
       } catch (error) {
-        this.$message.error(error.message)
+        this.$message.error(this.saveErrorMessage(error))
+        if (error.kind === 'timeout') await this.load()
       } finally {
         this.saving = false
       }
+    },
+    saveErrorMessage(error) {
+      if (error.stage === 'upload' && error.kind === 'timeout') return '图片上传超时，商品尚未保存。请检查网络或压缩图片后重试。'
+      if (error.stage === 'upload' && error.kind === 'network') return '图片没有传到服务器，商品尚未保存。请检查网络后重试。'
+      if (error.kind === 'timeout') return '保存超时，服务器可能已收到请求。正在刷新商品列表，请先确认保存结果再重试。'
+      if (error.kind === 'network') return '网络连接失败，商品尚未保存。请恢复网络后重试。'
+      return error.message
     },
     async toggle(product) {
       if (this.workingProduct) return

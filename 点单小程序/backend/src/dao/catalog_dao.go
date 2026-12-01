@@ -263,3 +263,10 @@ func (d *CatalogDao) FindImage(ctx context.Context, id string) (m.ProductImage, 
 	err := d.Orm.WithContext(ctx).First(&image, "id = ?", id).Error
 	return image, err
 }
+
+func (d *CatalogDao) SaveImageThumbnail(ctx context.Context, image *m.ProductImage) error {
+	return d.Orm.WithContext(ctx).Model(image).Updates(map[string]any{
+		"thumbnail_content_type": image.ThumbnailContentType,
+		"thumbnail_data":         image.ThumbnailData,
+	}).Error
+}

@@ -49,7 +49,6 @@ describe('快速小程序', () => {
 
     await vi.advanceTimersByTimeAsync(5000)
     await flushPromises()
-    expect(wrapper.get('.quick-header [role="status"]').text()).toBe('暂停预约')
     expect(document.title).toContain('暂停预约 · 将日常交给心动')
     expect(wrapper.get('.detail-price').text()).toContain('769')
     expect(wrapper.get('.detail-add').attributes('disabled')).toBeDefined()
@@ -75,14 +74,14 @@ it('空商城没有固定分类，后台新建的空分类也可以选择', asyn
   expect(wrapper.get('.quick-listing h2').text()).toBe('已改名')
 })
 
-it('页头显示预约状态与标语，不渲染封面，购物袋仍可提交预约', async () => {
+it('页头不渲染封面、状态或封面文案，购物袋仍可提交预约', async () => {
   const catalog = makeCatalog()
   catalog.settings.quickCover = '/api/v1/media/fixture'
   api.mockResolvedValueOnce(catalog)
   await render()
   expect(wrapper.find('img[src="/api/v1/media/fixture"]').exists()).toBe(false)
-  expect(wrapper.get('.quick-header [role="status"]').text()).toBe('接受预约')
-  expect(wrapper.get('.quick-brand-note').text()).toContain('将日常交给心动')
+  expect(wrapper.find('.quick-header [role="status"]').exists()).toBe(false)
+  expect(wrapper.find('.quick-brand-note').exists()).toBe(false)
   expect(wrapper.get('.quick-header').text()).not.toContain('快速小程序')
   expect(document.title).toContain('接受预约 · 将日常交给心动')
   await wrapper.get('button[aria-label="查看初光 · 经典莫桑钻戒"]').trigger('click')
@@ -287,10 +286,10 @@ it('在相册和颜色图之间切换，购物袋和预约采用所选颜色首�
   await wrapper.get('.detail-title button').trigger('click')
   await wrapper.get('button[aria-label="关闭窗口"]').trigger('click')
   await wrapper.get('button[aria-label="打开购物袋"]').trigger('click')
-  expect(wrapper.get('.bag-line-image img').attributes('src')).toBe(product.colorImages[color][0])
+  expect(wrapper.get('.bag-line-image img').attributes('src')).toBe(product.colorImages[color][0]+'?size=card')
   await wrapper.get('.s-bag-line input[type=checkbox]').setValue(true)
   await button('继续填写预约').trigger('click')
-  expect(wrapper.get('.checkout-summary img').attributes('src')).toBe(product.colorImages[color][0])
+  expect(wrapper.get('.checkout-summary img').attributes('src')).toBe(product.colorImages[color][0]+'?size=card')
 
   await wrapper.get('button[aria-label="关闭窗口"]').trigger('click')
   await wrapper.get('button[aria-label="查看云游 · 弧形帆布包"]').trigger('click')

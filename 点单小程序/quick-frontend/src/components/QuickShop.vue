@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 import Icon from '@/components/Icon.vue'
 import { assetUrl } from '@/config'
+import { mediaThumbnail } from '@/utils/productImages'
 import type { Product, ShopSetting } from '@/types/catalog'
 
 defineProps<{
@@ -41,12 +42,6 @@ function selectCategory(name: string) {
         <span class="quick-monogram" aria-hidden="true">S</span>
         <div class="quick-brand-copy">
           <h1 class="quick-wordmark"><a :href="quickHome">{{ settings.name }}</a></h1>
-          <p class="quick-brand-note">
-            <span class="quick-shop-state" :class="{ open: settings.open }" role="status">
-              <i aria-hidden="true"></i>{{ settings.open ? '接受预约' : '暂停预约' }}
-            </span>
-            <span>将日常交给心动</span>
-          </p>
         </div>
       </div>
       <div class="quick-actions">
@@ -90,7 +85,8 @@ function selectCategory(name: string) {
               @click="emit('viewProduct', product)"
             >
               <div class="quick-product-photo">
-                <img :src="assetUrl(product.image)" :alt="product.name" loading="lazy" decoding="async" />
+                <img :src="assetUrl(mediaThumbnail(product.image))" :alt="product.name"
+                  width="640" height="538" loading="lazy" decoding="async" />
                 <span v-if="product.stock < 1" class="quick-product-tag">暂时售罄</span>
               </div>
               <div class="quick-product-copy">
@@ -149,7 +145,6 @@ function selectCategory(name: string) {
 
 .quick-brand,
 .quick-actions,
-.quick-shop-state,
 .quick-footer > span {
   display: flex;
   align-items: center;
@@ -167,16 +162,6 @@ function selectCategory(name: string) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.quick-brand-note {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 3px 8px;
-  margin: 5px 0 0;
-  color: var(--quick-muted);
-  font-size: 12px;
-  line-height: 1.45;
 }
 .quick-monogram {
   display: grid;
@@ -215,11 +200,6 @@ function selectCategory(name: string) {
   font: 600 10px/1.25 system-ui, sans-serif;
 }
 .quick-main { max-width: 1168px; margin: auto; padding: 26px 24px 48px; }
-
-.quick-shop-state { gap: 5px; flex-shrink: 0; font-weight: 650; color: #6f533a; }
-.quick-shop-state.open { color: #405438; }
-.quick-shop-state i { width: 7px; height: 7px; border-radius: 50%; background: #967454; }
-.quick-shop-state.open i { background: #5b784e; }
 
 .quick-catalog {
   display: grid;
@@ -363,7 +343,6 @@ function selectCategory(name: string) {
   .quick-header { min-height: 65px; padding: 7px 12px; gap: 8px; }
   .quick-brand { gap: 9px; }
   .quick-brand .quick-wordmark { font-size: 17px; }
-  .quick-brand-note { column-gap: 6px; margin-top: 4px; }
   .quick-monogram { flex-basis: 34px; height: 34px; font-size: 22px; }
   .quick-actions { gap: 6px; }
   .quick-main { padding: 13px 12px 35px; }

@@ -360,10 +360,10 @@ it('在相册和颜色图之间切换，购物袋和预约采用所选颜色首�
   await wrapper.get('.detail-title button').trigger('click')
   await wrapper.get('button[aria-label="关闭窗口"]').trigger('click')
   await wrapper.get('button[aria-label="打开购物袋"]').trigger('click')
-  expect(wrapper.get('.bag-line-image img').attributes('src')).toBe(product.colorImages[color][0])
+  expect(wrapper.get('.bag-line-image img').attributes('src')).toBe(product.colorImages[color][0]+'?size=card')
   await wrapper.get('.s-bag-line input[type=checkbox]').setValue(true)
   await button('继续填写预约').trigger('click')
-  expect(wrapper.get('.checkout-summary img').attributes('src')).toBe(product.colorImages[color][0])
+  expect(wrapper.get('.checkout-summary img').attributes('src')).toBe(product.colorImages[color][0]+'?size=card')
 
   await wrapper.get('button[aria-label="关闭窗口"]').trigger('click')
   await wrapper.get('button[aria-label="查看云游 · 弧形帆布包"]').trigger('click')

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import Icon from '@/components/Icon.vue'
 import ProductGallery from '@/components/ProductGallery.vue'
-import { productImages } from '@/utils/productImages'
+import { mediaThumbnail, productImages } from '@/utils/productImages'
 import CustomerAccount from '@/components/CustomerAccount.vue'
 import QuickShop from '@/components/QuickShop.vue'
 import { assetUrl } from '@/config'
@@ -43,7 +43,7 @@ const {categories,visible,settings,loading,error,toast,category,overlay,selected
                 :aria-label="'选择 ' + l.product.name + ' · ' + l.variant + ' · ' + l.color" @change="toggleLine(l)">
               <span aria-hidden="true"></span>
             </label>
-            <button class="bag-line-image" @click="openProduct(l.product, l)"><img :src="assetUrl((productImages(l.product, l.color)[0] || l.product.image))" :alt="l.product.name"></button>
+            <button class="bag-line-image" @click="openProduct(l.product, l)"><img :src="assetUrl(mediaThumbnail(productImages(l.product, l.color)[0] || l.product.image))" :alt="l.product.name" loading="lazy" decoding="async"></button>
             <div class="bag-line-description">
               <small v-if="l.product.english">{{ l.product.english }}</small>
               <h3>{{ l.product.name }}</h3>
@@ -65,7 +65,7 @@ const {categories,visible,settings,loading,error,toast,category,overlay,selected
           <button class="checkout-back" type="button" :disabled="busy" @click="setCheckout(false)">← {{ directLine ? '返回商品' : '返回购物袋' }}</button>
           <ul v-if="checkoutLines.length" class="checkout-summary" aria-label="本次预约商品">
             <li v-for="line in checkoutLines" :key="line.key">
-              <img :src="assetUrl((productImages(line.product, line.color)[0] || line.product.image))" alt="">
+              <img :src="assetUrl(mediaThumbnail(productImages(line.product, line.color)[0] || line.product.image))" alt="" loading="lazy" decoding="async">
               <span>{{ line.product.name }}<small>{{ line.variant }} · {{ line.color }} × {{ line.quantity }}</small></span>
               <strong>¥ {{ money(line.quantity * line.product.price) }}</strong>
             </li>
@@ -118,7 +118,7 @@ const {categories,visible,settings,loading,error,toast,category,overlay,selected
       <section v-if="!checkout && legacySaved.length" class="legacy-saved">
         <h3>之前收藏的商品</h3>
         <button v-for="p in legacySaved" :key="p.id" type="button" @click="openProduct(p)">
-          <img :src="assetUrl(p.image)" :alt="p.name"><span>{{ p.name }}<small>选好规格后点爱心加入购物袋</small></span><Icon name="arrow" :size="16"/>
+          <img :src="assetUrl(mediaThumbnail(p.image))" :alt="p.name" loading="lazy" decoding="async"><span>{{ p.name }}<small>选好规格后点爱心加入购物袋</small></span><Icon name="arrow" :size="16"/>
         </button>
       </section>
       <div v-if="count || checkout" class="bag-checkout" :class="{ 'is-checkout': checkout }" v-loading="busy" element-loading-background="rgba(255,254,250,0.8)">
@@ -160,7 +160,7 @@ const {categories,visible,settings,loading,error,toast,category,overlay,selected
         <div v-if="historyData.length" class="customer-order-list">
           <button v-for="o in historyData" :key="o.id" @click="track(o)">
             <div class="customer-order-heading"><span>{{ o.number }}</span><b :class="o.status">{{ orderStatus(o) }}</b></div>
-            <div class="customer-order-images"><img v-for="(i,n) in o.items.slice(0,3)" :key="n" :src="assetUrl(i.image)" :alt="i.name"></div>
+            <div class="customer-order-images"><img v-for="(i,n) in o.items.slice(0,3)" :key="n" :src="assetUrl(mediaThumbnail(i.image))" :alt="i.name" loading="lazy" decoding="async"></div>
             <span class="customer-order-foot">{{ new Date(o.createdAt).toLocaleDateString('zh-CN') }}<strong>¥ {{ money(o.total) }} <Icon name="chevron" :size="15"/></strong></span>
           </button>
         </div>

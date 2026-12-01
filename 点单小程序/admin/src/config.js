@@ -1,7 +1,8 @@
 // 管理端独立配置，不从顾客工程导入代码或令牌。
 export const APP_CONFIG = {
   apiBase: '/api/v1',
-  timeout: 15000,
+  timeout: 30000,
+  uploadTimeout: 60000,
   // 生产环境统一使用80端口，商城在根路径，管理端在/admin/。
   storefrontURL: process.env.NODE_ENV === 'production'
     ? `${window.location.origin}/`

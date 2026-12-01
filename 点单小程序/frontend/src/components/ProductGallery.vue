@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import Icon from '@/components/Icon.vue'
+import { mediaThumbnail } from '@/utils/productImages'
 
 const props = defineProps<{ images: string[]; name: string }>()
 const index = ref(0)
@@ -50,7 +51,7 @@ function touchEnd(event: TouchEvent) {
     <div v-if="images.length > 1" class="gallery-thumbnails" aria-label="选择商品图片">
       <button v-for="(image, number) in images" :key="image" type="button"
         :aria-label="'查看商品图 ' + (number + 1)" :aria-pressed="index === number" @click="choose(number)">
-        <img :src="image" alt="" loading="lazy">
+        <img :src="mediaThumbnail(image)" alt="" loading="lazy" decoding="async">
       </button>
     </div>
   </section>

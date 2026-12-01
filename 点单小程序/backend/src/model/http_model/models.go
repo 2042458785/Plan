@@ -61,9 +61,11 @@ type ShopSetting struct {
 const DeliveryFeeCents int64 = 200
 
 type ProductImage struct {
-	ID          string `gorm:"primaryKey;size:48"`
-	ContentType string `gorm:"size:40;not null"`
-	Data        []byte `gorm:"type:longblob;not null"`
+	ID                   string `gorm:"primaryKey;size:48"`
+	ContentType          string `gorm:"size:40;not null"`
+	Data                 []byte `gorm:"type:longblob;not null"`
+	ThumbnailContentType string `gorm:"size:40;not null;default:''"`
+	ThumbnailData        []byte `gorm:"type:longblob"`
 }
 
 type Order struct {

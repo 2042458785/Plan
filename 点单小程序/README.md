@@ -66,7 +66,7 @@ npm install
 npm run serve
 ```
 
-快速前台入口为 `http://localhost:8083/quick/`，页面源码在 `quick-frontend/src/views/QuickStorefrontView.vue`，动态封面和分类在 `quick-frontend/src/components/QuickShop.vue`。在该目录执行 `npm run build`，产物独立写入 `quick-frontend/quick/`。两个前台通过各自的 API 请求读取同一个 Go 后端的商品和店铺设置，预约也进入同一个商家后台。部署在同一 IP 和端口时，顾客可在两个前台间继续使用购物袋。开发时两个端口各自保存购物袋。
+快速前台入口为 `http://localhost:8083/quick/`，页面源码在 `quick-frontend/src/views/QuickStorefrontView.vue`，分类和商品列表在 `quick-frontend/src/components/QuickShop.vue`。快速前台不显示横幅封面或封面下方文案，页头只保留店铺名称、账号和购物袋入口。在该目录执行 `npm run build`，产物独立写入 `quick-frontend/quick/`。两个前台通过各自的 API 请求读取同一个 Go 后端的商品和店铺设置，预约也进入同一个商家后台。部署在同一 IP 和端口时，顾客可在两个前台间继续使用购物袋。开发时两个端口各自保存购物袋。
 
 ## 独立商家端启动
 
@@ -90,7 +90,7 @@ npm run serve
 
 顾客可用中国大陆手机号或微信号作为登录名，注册时设置密码。服务端生成固定顾客编号，登录后可修改称呼和默认寝室地址，并查看该账号的新预约。已有预约仍可在原浏览器的「本机预约」中查看。手机号和微信号用于登录名，站内注册没有短信验证或微信授权。
 
-公网顾客账号需通过 HTTPS；本机可用 `localhost` 或 `127.0.0.1` 联调。原有 HTTP 入口仍可浏览商城和填写普通预约。后台「店铺设置」可上传或恢复快速小程序封面。
+公网顾客账号需通过 HTTPS；本机可用 `localhost` 或 `127.0.0.1` 联调。原有 HTTP 入口仍可浏览商城和填写普通预约。`quickCover` 字段仅为兼容旧数据保留，不再作为快速前台图片渲染。
 
 ## 数据库结构
 

@@ -15,6 +15,7 @@ import (
 	"github.com/golang-jwt/jwt/v4"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
+	"image/jpeg"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -537,6 +538,11 @@ func TestCatalogAndDeliveryIntegration(t *testing.T) {
 	w = call(f.router, "GET", image.URL, nil, "", "")
 	if w.Code != 200 || w.Header().Get("Content-Type") != "image/jpeg" || !bytes.Equal(w.Body.Bytes(), data) {
 		t.Fatal("上传图片无法从公开接口原样读取")
+	}
+	w = call(f.router, "GET", image.URL+"?size=card", nil, "", "")
+	imageConfig, decodeErr := jpeg.DecodeConfig(bytes.NewReader(w.Body.Bytes()))
+	if w.Code != 200 || decodeErr != nil || w.Body.Len() >= len(data) || max(imageConfig.Width, imageConfig.Height) > 640 {
+		t.Fatal("商品列表缩略图没有缩小或无法读取")
 	}
 
 	productInput := m.ProductInput{CategoryID: category.ID, Name: "测试包", Price: 2800, Image: image.URL, Available: true,
