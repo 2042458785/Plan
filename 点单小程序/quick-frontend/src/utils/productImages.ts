@@ -1,10 +1,10 @@
-import type { Product } from '@/types/catalog'
+import type { Product } from '@/types/catalog';
 
 export function productImages(product: Product, color: string): string[] {
-  const specific = product.colorImages?.[color]
-  if (Array.isArray(specific) && specific.length) return specific
-  if (product.gallery?.length) return product.gallery
-  return product.image ? [product.image] : []
+  const specific = product.colorImages?.[color];
+  if (Array.isArray(specific) && specific.length) return specific;
+  if (product.gallery?.length) return product.gallery;
+  return product.image ? [product.image] : [];
 }
 
 /**
@@ -12,6 +12,6 @@ export function productImages(product: Product, color: string): string[] {
  * bundled /images assets keep their original URL.
  */
 export function mediaThumbnail(path: string): string {
-  if (!path.startsWith('/api/v1/media/')) return path
-  return `${path}${path.includes('?') ? '&' : '?'}size=card`
+  if (!path.startsWith('/api/v1/media/')) return path;
+  return `${path}${path.includes('?') ? '&' : '?'}size=card`;
 }
