@@ -2,3 +2,4 @@
 __pycache__/
 .runtime/
 .DS_Store
+polymarket_project/data/
