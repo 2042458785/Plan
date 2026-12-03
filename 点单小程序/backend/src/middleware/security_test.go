@@ -13,7 +13,7 @@ import (
 func TestAdminRoutesRejectWithoutAuthentication(t *testing.T) {
 	cfg := &config.AppConfig{Server: config.ServerConfig{Mode: "release"}, JWT: config.JWTConfig{Secret: "unit-test-secret-with-32-characters", Issuer: "unit"}}
 	handler := router.SetupRouter(cfg, &gorm.DB{}, &service.CatalogService{}, &service.OrderService{}, &service.AuthService{Config: cfg.JWT})
-	for _, item := range []struct{ method, path string }{{"GET", "/api/v1/admin/catalog"}, {"GET", "/api/v1/admin/orders"}, {"GET", "/api/v1/admin/session"}, {"GET", "/api/v1/admin/dashboard"}, {"PATCH", "/api/v1/admin/orders/unknown"}, {"PUT", "/api/v1/admin/products/new"}, {"PUT", "/api/v1/admin/settings"}, {"POST", "/api/v1/admin/logout"}} {
+	for _, item := range []struct{ method, path string }{{"GET", "/api/v1/admin/catalog"}, {"GET", "/api/v1/admin/orders"}, {"GET", "/api/v1/admin/session"}, {"GET", "/api/v1/admin/dashboard"}, {"PATCH", "/api/v1/admin/orders/unknown"}, {"PUT", "/api/v1/admin/products/new"}, {"DELETE", "/api/v1/admin/products/unknown"}, {"PUT", "/api/v1/admin/settings"}, {"POST", "/api/v1/admin/logout"}} {
 		for _, token := range []string{"", "Bearer forged.invalid.token"} {
 			req := httptest.NewRequest(item.method, item.path, bytes.NewBufferString(`{}`))
 			req.Header.Set("Content-Type", "application/json")

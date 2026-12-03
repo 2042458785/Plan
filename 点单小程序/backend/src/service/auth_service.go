@@ -4,6 +4,7 @@ import (
 	"Boutique/src/api"
 	"Boutique/src/config"
 	"Boutique/src/dao"
+	"Boutique/src/global"
 	m "Boutique/src/model/http_model"
 	"Boutique/src/utils"
 	"context"
@@ -28,7 +29,7 @@ type AuthService struct {
 
 func (s *AuthService) key(id string) string { return "suxu:" + s.Namespace + ":admin-session:" + id }
 func (s *AuthService) Login(ctx context.Context, in m.LoginInput, ip string) (map[string]any, error) {
-	if len(in.Username) > 60 || len(in.Password) > 200 {
+	if len(in.Username) > 60 || len(in.Password) > 72 {
 		return nil, api.Problem(400, "账号或密码格式不正确")
 	}
 	user, e := s.Dao.Authenticate(ctx, in, ip)
@@ -85,7 +86,9 @@ func (s *AuthService) Logout(ctx context.Context, id string) error {
 		return e
 	}
 	if s.Redis != nil {
-		return s.Redis.Del(ctx, s.key(id)).Err()
+		if e := s.Redis.Del(ctx, s.key(id)).Err(); e != nil && global.Logger != nil {
+			global.Logger.Warnw("清理Redis管理会话缓存失败", "module", "service/auth", "op", "Logout", "err", e)
+		}
 	}
 	return nil
 }

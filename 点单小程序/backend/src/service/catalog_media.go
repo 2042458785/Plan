@@ -21,15 +21,18 @@ import (
 )
 
 const MaxImageSize = 4 << 20
+const maxImageDimension = 8192
+const maxImagePixels = 25_000_000
 const cardImageMaxSide = 640
 const cardImageQuality = 78
+const originalThumbSentinel = "original"
 
 var mediaID = regexp.MustCompile(`^[a-f0-9]{48}$`)
 var mediaPath = regexp.MustCompile(`^/api/v1/media/[a-f0-9]{48}$`)
 
-func (s *CatalogService) UploadImage(ctx context.Context, file io.Reader) (string, error) {
+func (s *CatalogService) UploadImage(ctx context.Context, file io.Reader, adminID ...uint) (string, error) {
 	data, err := io.ReadAll(io.LimitReader(file, MaxImageSize+1))
-	if err != nil || len(data) > MaxImageSize {
+	if err != nil || len(data) == 0 || len(data) > MaxImageSize {
 		return "", api.Problem(400, "图片读取失败或超过 4 MB")
 	}
 	contentType := http.DetectContentType(data)
@@ -39,11 +42,30 @@ func (s *CatalogService) UploadImage(ctx context.Context, file io.Reader) (strin
 		return "", api.Problem(400, "请上传 JPG、PNG、WebP 或 GIF 图片")
 	}
 	productImage := m.ProductImage{ID: utils.RandomID(), ContentType: contentType, Data: data}
-	if thumbnail, err := cardThumbnail(data); err == nil && len(thumbnail) > 0 {
-		productImage.ThumbnailContentType = "image/jpeg"
-		productImage.ThumbnailData = thumbnail
+	if contentType == "image/webp" {
+		// 标准库未内置 WebP 解码器，直接标记复用原图避免每次请求重复尝试解码。
+		productImage.ThumbnailContentType = originalThumbSentinel
+	} else {
+		thumbnail, thumbErr := cardThumbnail(data)
+		if thumbErr != nil {
+			var p *api.BusinessError
+			if errors.As(thumbErr, &p) {
+				return "", thumbErr
+			}
+			return "", api.Problem(400, "图片格式无效或已损坏")
+		}
+		if len(thumbnail) > 0 {
+			productImage.ThumbnailContentType = "image/jpeg"
+			productImage.ThumbnailData = thumbnail
+		} else {
+			productImage.ThumbnailContentType = originalThumbSentinel
+		}
 	}
-	if err := s.Dao.CreateImage(ctx, &productImage); err != nil {
+	var actor uint
+	if len(adminID) > 0 {
+		actor = adminID[0]
+	}
+	if err := s.Dao.CreateImage(ctx, &productImage, actor); err != nil {
 		return "", err
 	}
 	return "/api/v1/media/" + productImage.ID, nil
@@ -53,30 +75,55 @@ func (s *CatalogService) Image(ctx context.Context, id string, card bool) (m.Pro
 	if !mediaID.MatchString(id) {
 		return m.ProductImage{}, api.Problem(404, "图片不存在")
 	}
-	image, err := s.Dao.FindImage(ctx, id)
+	if !card {
+		img, err := s.Dao.FindImageFull(ctx, id)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return m.ProductImage{}, api.Problem(404, "图片不存在")
+		}
+		return img, err
+	}
+	thumb, err := s.Dao.FindImageCardMeta(ctx, id)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return m.ProductImage{}, api.Problem(404, "图片不存在")
 	}
-	if err != nil || !card {
-		return image, err
+	if err != nil {
+		return m.ProductImage{}, err
 	}
-	if len(image.ThumbnailData) == 0 {
-		thumbnail, generateErr := cardThumbnail(image.Data)
-		if generateErr == nil && len(thumbnail) > 0 {
-			image.ThumbnailContentType = "image/jpeg"
-			image.ThumbnailData = thumbnail
-			// A failed cache write must not make an otherwise valid image unavailable.
-			_ = s.Dao.SaveImageThumbnail(ctx, &image)
-		}
+	if len(thumb.ThumbnailData) > 0 && thumb.ThumbnailContentType != "" && thumb.ThumbnailContentType != originalThumbSentinel {
+		thumb.Data = thumb.ThumbnailData
+		thumb.ContentType = thumb.ThumbnailContentType
+		return thumb, nil
 	}
-	if len(image.ThumbnailData) > 0 {
-		image.Data = image.ThumbnailData
-		image.ContentType = image.ThumbnailContentType
+	full, err := s.Dao.FindImageFull(ctx, id)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return m.ProductImage{}, api.Problem(404, "图片不存在")
 	}
-	return image, nil
+	if err != nil || thumb.ThumbnailContentType == originalThumbSentinel {
+		return full, err
+	}
+	thumbnail, generateErr := cardThumbnail(full.Data)
+	if generateErr == nil && len(thumbnail) > 0 {
+		full.ThumbnailContentType = "image/jpeg"
+		full.ThumbnailData = thumbnail
+		_ = s.Dao.SaveImageThumbnail(ctx, &full)
+		full.Data = full.ThumbnailData
+		full.ContentType = full.ThumbnailContentType
+	} else if generateErr == nil {
+		full.ThumbnailContentType = originalThumbSentinel
+		full.ThumbnailData = nil
+		_ = s.Dao.SaveImageThumbnail(ctx, &full)
+	}
+	return full, nil
 }
 
 func cardThumbnail(data []byte) ([]byte, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxImageDimension || cfg.Height > maxImageDimension || int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
+		return nil, api.Problem(400, "图片分辨率过大，请压缩后再上传")
+	}
 	source, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, err

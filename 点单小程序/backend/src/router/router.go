@@ -20,7 +20,11 @@ func SetupRouter(cfg *config.AppConfig, db *gorm.DB, catalog *service.CatalogSer
 	}
 	gin.SetMode(cfg.Server.Mode)
 	r := gin.New()
-	_ = r.SetTrustedProxies(nil)
+	if len(cfg.Server.TrustedProxies) > 0 {
+		_ = r.SetTrustedProxies(cfg.Server.TrustedProxies)
+	} else {
+		_ = r.SetTrustedProxies(nil)
+	}
 	r.Use(middleware.Recovery(), middleware.SecurityHeaders(), middleware.CorsMiddleware(cfg), middleware.RateLimit(cfg.RateLimit), middleware.AuthMiddleware(cfg, auth))
 	catalogController := ctl.NewCatalogController(catalog)
 	orderController := ctl.NewOrderController(orders)
@@ -50,7 +54,8 @@ func SetupRouter(cfg *config.AppConfig, db *gorm.DB, catalog *service.CatalogSer
 	v1.GET("/media/:id", catalogController.Image)
 	v1.POST("/orders", orderController.Create)
 	v1.GET("/orders/:id", orderController.Lookup)
-	customers := v1.Group("/customers", ctl.CustomerTransport)
+	v1.POST("/orders/:id/cancel", orderController.CustomerCancel)
+	customers := v1.Group("/customers", ctl.CustomerTransportWithProxies(cfg.Server.TrustedProxies))
 	customers.POST("/register", customerController.Credentials(true))
 	customers.POST("/login", customerController.Credentials(false))
 	account := customers.Group("", customerController.RequireAccount)
@@ -60,6 +65,7 @@ func SetupRouter(cfg *config.AppConfig, db *gorm.DB, catalog *service.CatalogSer
 	account.POST("/orders", orderController.Create)
 	account.GET("/orders", orderController.CustomerOrders)
 	account.GET("/orders/:id", orderController.CustomerOrder)
+	account.POST("/orders/:id/cancel", orderController.CustomerCancel)
 	// 所有管理接口都经过服务端 JWT、角色与持久化会话校验。
 	admin := v1.Group("/admin")
 	admin.POST("/login", authController.Login)
@@ -70,6 +76,7 @@ func SetupRouter(cfg *config.AppConfig, db *gorm.DB, catalog *service.CatalogSer
 	admin.GET("/orders", orderController.List)
 	admin.PATCH("/orders/:id", orderController.Update)
 	admin.PUT("/products/:id", catalogController.SaveProduct)
+	admin.DELETE("/products/:id", catalogController.DeleteProduct)
 	admin.PUT("/categories/:id", catalogController.SaveCategory)
 	admin.DELETE("/categories/:id", catalogController.DeleteCategory)
 	admin.POST("/media", catalogController.UploadImage)

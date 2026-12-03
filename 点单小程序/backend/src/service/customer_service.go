@@ -23,7 +23,7 @@ var wechatID = regexp.MustCompile(`^[a-z][a-z0-9_-]{5,19}$`)
 var customerToken = regexp.MustCompile(`^[a-f0-9]{48}$`)
 
 func customerContact(raw string) string {
-	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), "+86")
+	return strings.TrimSpace(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), "+86"))
 }
 
 func customerNameValid(name string) bool {
@@ -52,21 +52,18 @@ func (s *CustomerService) Register(ctx context.Context, in m.CustomerCredentials
 	return account, token, s.Dao.Register(ctx, account, session)
 }
 
-func (s *CustomerService) Login(ctx context.Context, in m.CustomerCredentials) (m.CustomerAccount, string, error) {
+func (s *CustomerService) Login(ctx context.Context, in m.CustomerCredentials, ip ...string) (m.CustomerAccount, string, error) {
 	contact := customerContact(in.Contact)
 	if len(in.Password) < 10 || len(in.Password) > 72 || (!phoneNumber.MatchString(contact) && !wechatID.MatchString(contact)) {
 		return m.CustomerAccount{}, "", api.Problem(401, "账号或密码不正确")
 	}
-	account, err := s.Dao.ByContact(ctx, contact)
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		return account, "", err
+	clientIP := ""
+	if len(ip) > 0 {
+		clientIP = ip[0]
 	}
-	hash := account.PasswordHash
-	if hash == "" {
-		hash = "$2a$10$7EqJtq98hPqEX7fNZaFWoO5WxhUqjKQ1mJ0Y1aGfFFh14Hk6Cvhva"
-	}
-	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(in.Password)) != nil || account.ID == "" {
-		return account, "", api.Problem(401, "账号或密码不正确")
+	account, err := s.Dao.Authenticate(ctx, contact, in.Password, clientIP)
+	if err != nil {
+		return m.CustomerAccount{}, "", err
 	}
 	token, session := newCustomerSession(account.ID)
 	return account, token, s.Dao.CreateSession(ctx, session)
@@ -90,7 +87,7 @@ func (s *CustomerService) Logout(ctx context.Context, token string) error {
 func (s *CustomerService) SaveProfile(ctx context.Context, account m.CustomerAccount, in m.CustomerProfileInput) (m.CustomerAccount, error) {
 	in.Name = strings.TrimSpace(in.Name)
 	in.Dorm = strings.TrimSpace(in.Dorm)
-	if !customerNameValid(in.Name) || len(in.Dorm) > 300 {
+	if !customerNameValid(in.Name) || utf8.RuneCountInString(in.Dorm) > 300 {
 		return account, api.Problem(400, "请检查称呼和寝室地址长度")
 	}
 	return s.Dao.UpdateProfile(ctx, account, in)

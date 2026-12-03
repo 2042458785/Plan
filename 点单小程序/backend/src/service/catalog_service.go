@@ -14,12 +14,15 @@ type CatalogService struct{ Dao *dao.CatalogDao }
 
 func (s *CatalogService) Catalog(ctx context.Context, admin bool) (map[string]any, error) {
 	products, categories, setting, e := s.Dao.Catalog(ctx, admin)
-	return map[string]any{"products": products, "categories": categories, "settings": setting, "deliveryFee": m.DeliveryFeeCents}, e
+	return map[string]any{"products": products, "categories": categories, "settings": setting, "deliveryFee": setting.DeliveryFee}, e
 }
 func (s *CatalogService) SaveProduct(ctx context.Context, id string, p m.ProductInput, adminID uint) (m.ProductView, error) {
 	p.Name = strings.TrimSpace(p.Name)
 	p.Category = strings.TrimSpace(p.Category)
-	if p.Name == "" || len(p.Name) > 100 || (p.CategoryID == 0 && p.Category == "") || len(p.Category) > 240 || p.Price < 1 || p.Price > 1000000 || len(p.Description) > 500 || len(p.Material) > 300 || len(p.Details) > 3000 || (p.Care != nil && len(*p.Care) > 3000) || len(p.English) > 200 || len(p.Image) > 1000 || len(p.SKUs) < 1 || len(p.SKUs) > 120 {
+	p.English = strings.TrimSpace(p.English)
+	p.Description = strings.TrimSpace(p.Description)
+	p.Material = strings.TrimSpace(p.Material)
+	if p.Name == "" || utf8.RuneCountInString(p.Name) > 100 || (p.CategoryID == 0 && p.Category == "") || utf8.RuneCountInString(p.Category) > 60 || p.Price < 1 || p.Price > 1000000 || utf8.RuneCountInString(p.Description) > 500 || utf8.RuneCountInString(p.Material) > 300 || utf8.RuneCountInString(p.Details) > 3000 || (p.Care != nil && utf8.RuneCountInString(*p.Care) > 3000) || utf8.RuneCountInString(p.English) > 200 || len(p.Image) > 1000 || len(p.SKUs) < 1 || len(p.SKUs) > 120 {
 		return m.ProductView{}, api.Problem(400, "请检查名称、分类、价格、规格和描述长度")
 	}
 	if p.Gallery == nil && !validCatalogImage(p.Image) {
@@ -32,7 +35,7 @@ func (s *CatalogService) SaveProduct(ctx context.Context, id string, p m.Product
 		sku.Color = strings.TrimSpace(sku.Color)
 		p.SKUs[i] = sku
 		key := strings.ToLower(sku.Variant) + "\x00" + strings.ToLower(sku.Color)
-		if strings.TrimSpace(sku.Variant) == "" || strings.TrimSpace(sku.Color) == "" || len(sku.Variant) > 100 || len(sku.Color) > 100 || sku.Stock < 0 || sku.Stock > 100000 || keys[key] {
+		if sku.Variant == "" || sku.Color == "" || utf8.RuneCountInString(sku.Variant) > 100 || utf8.RuneCountInString(sku.Color) > 100 || sku.Stock < 0 || sku.Stock > 100000 || keys[key] {
 			return m.ProductView{}, api.Problem(400, "规格、颜色或库存无效，不能出现重复规格")
 		}
 		keys[key] = true
@@ -48,13 +51,26 @@ func (s *CatalogService) SaveProduct(ctx context.Context, id string, p m.Product
 	}
 	return s.Dao.SaveProduct(ctx, id, p, adminID)
 }
-func (s *CatalogService) SaveSettings(ctx context.Context, v m.ShopSetting, adminID uint) (m.ShopSetting, error) {
-	v.QuickCover = strings.TrimSpace(v.QuickCover)
-	if v.QuickCover != "" && (len(v.QuickCover) > 1000 || !validCatalogImage(v.QuickCover)) {
-		return v, api.Problem(400, "请上传封面图片或填写有效的 HTTPS 图片地址")
+func (s *CatalogService) DeleteProduct(ctx context.Context, id string, adminID uint) error {
+	if id == "" || len(id) > 48 {
+		return api.Problem(400, "商品编号不正确")
 	}
-	if strings.TrimSpace(v.Name) == "" || len(v.Name) > 100 || len(v.Announcement) > 1000 || len(v.Location) > 300 || len(v.Hours) > 100 {
-		return v, api.Problem(400, "店铺信息长度不正确")
+	return s.Dao.DeleteProduct(ctx, id, adminID)
+}
+func (s *CatalogService) SaveSettings(ctx context.Context, v m.ShopSettingInput, adminID uint) (m.ShopSetting, error) {
+	v.QuickCover = strings.TrimSpace(v.QuickCover)
+	v.Name = strings.TrimSpace(v.Name)
+	v.Announcement = strings.TrimSpace(v.Announcement)
+	v.Location = strings.TrimSpace(v.Location)
+	v.Hours = strings.TrimSpace(v.Hours)
+	if v.QuickCover != "" && (len(v.QuickCover) > 1000 || !validCatalogImage(v.QuickCover)) {
+		return m.ShopSetting{}, api.Problem(400, "请上传封面图片或填写有效的 HTTPS 图片地址")
+	}
+	if v.Name == "" || utf8.RuneCountInString(v.Name) > 100 || utf8.RuneCountInString(v.Announcement) > 1000 || utf8.RuneCountInString(v.Location) > 300 || utf8.RuneCountInString(v.Hours) > 100 {
+		return m.ShopSetting{}, api.Problem(400, "店铺信息长度不正确")
+	}
+	if v.DeliveryFee != nil && (*v.DeliveryFee < 0 || *v.DeliveryFee > 10000) {
+		return m.ShopSetting{}, api.Problem(400, "配送费须在 0 至 100 元之间")
 	}
 	return s.Dao.SaveSettings(ctx, v, adminID)
 }

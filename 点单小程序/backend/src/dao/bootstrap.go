@@ -92,7 +92,10 @@ func initializeCatalog(tx *gorm.DB, state LegacyState) error {
 	setting := state.Settings
 	setting.ID = 1
 	setting.Version = 1
-	return tx.Create(&setting).Error
+	if setting.DeliveryFee == 0 {
+		setting.DeliveryFee = m.DeliveryFeeCents
+	}
+	return tx.Save(&setting).Error
 }
 func Bootstrap(ctx context.Context, db *gorm.DB, username, password string, seed bool) error {
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -124,7 +127,7 @@ func Bootstrap(ctx context.Context, db *gorm.DB, username, password string, seed
 				}
 				return initializeCatalog(tx, data)
 			}
-			return tx.Create(&m.ShopSetting{ID: 1, Name: "素序 SUXU", Open: false, Version: 1}).Error
+			return tx.Create(&m.ShopSetting{ID: 1, Name: "素序 SUXU", Open: false, DeliveryFee: m.DeliveryFeeCents, Version: 1}).Error
 		}
 		return nil
 	})
@@ -139,7 +142,9 @@ func ImportLegacy(ctx context.Context, db *gorm.DB, data []byte) error {
 	}
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var count int64
-		tx.Model(&m.MigrationRecord{}).Where("name = ?", "legacy-json-v1").Count(&count)
+		if e := tx.Model(&m.MigrationRecord{}).Where("name = ?", "legacy-json-v1").Count(&count).Error; e != nil {
+			return e
+		}
 		if count > 0 {
 			return api.Problem(409, "旧数据已经导入，不会重复执行")
 		}

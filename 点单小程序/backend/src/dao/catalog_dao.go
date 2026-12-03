@@ -10,6 +10,7 @@ import (
 	"gorm.io/gorm/clause"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -100,13 +101,15 @@ func (d *CatalogDao) SaveProduct(ctx context.Context, id string, input m.Product
 		// 规格记录保留 ID，已有订单仍可引用历史规格。不存在的旧规格只下架，不物理删除。
 		old := map[string]m.ProductSKU{}
 		for _, sku := range product.SKUs {
-			old[sku.Variant+"\x00"+sku.Color] = sku
+			old[strings.ToLower(sku.Variant)+"\x00"+strings.ToLower(sku.Color)] = sku
 		}
 		seen := map[string]bool{}
 		inputs := append([]m.SKUInput{}, input.SKUs...)
-		sort.Slice(inputs, func(i, j int) bool { return inputs[i].Variant+inputs[i].Color < inputs[j].Variant+inputs[j].Color })
+		sort.Slice(inputs, func(i, j int) bool {
+			return strings.ToLower(inputs[i].Variant)+"\x00"+strings.ToLower(inputs[i].Color) < strings.ToLower(inputs[j].Variant)+"\x00"+strings.ToLower(inputs[j].Color)
+		})
 		for _, in := range inputs {
-			key := in.Variant + "\x00" + in.Color
+			key := strings.ToLower(in.Variant) + "\x00" + strings.ToLower(in.Color)
 			seen[key] = true
 			sku, exists := old[key]
 			before := sku.Stock
@@ -117,6 +120,8 @@ func (d *CatalogDao) SaveProduct(ctx context.Context, id string, input m.Product
 					return e
 				}
 				before = sku.Stock
+				sku.Variant = in.Variant
+				sku.Color = in.Color
 				sku.Version++
 			}
 			sku.Stock = in.Stock
@@ -185,7 +190,27 @@ func updateProductImages(product *m.Product, input m.ProductInput) error {
 	return nil
 }
 
-func (d *CatalogDao) SaveSettings(ctx context.Context, input m.ShopSetting, adminID uint) (m.ShopSetting, error) {
+func (d *CatalogDao) DeleteProduct(ctx context.Context, id string, adminID uint) error {
+	return utils.WithTransaction(ctx, d.Orm, func(tx *gorm.DB) error {
+		var product m.Product
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&product, "id = ?", id).Error; err != nil {
+			if err == gorm.ErrRecordNotFound {
+				return api.Problem(404, "商品不存在")
+			}
+			return err
+		}
+		if err := tx.Where("product_id = ?", id).Delete(&m.ProductSKU{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Delete(&product).Error; err != nil {
+			return err
+		}
+		return tx.Create(&m.AdminAuditLog{AdminID: adminID, Action: "delete_product", ResourceID: id}).Error
+	})
+}
+
+func (d *CatalogDao) SaveSettings(ctx context.Context, input m.ShopSettingInput, adminID uint) (m.ShopSetting, error) {
+	var saved m.ShopSetting
 	e := utils.WithTransaction(ctx, d.Orm, func(tx *gorm.DB) error {
 		var old m.ShopSetting
 		if e := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&old, 1).Error; e != nil {
@@ -194,14 +219,27 @@ func (d *CatalogDao) SaveSettings(ctx context.Context, input m.ShopSetting, admi
 		if input.Version != old.Version {
 			return api.Problem(409, "店铺信息已变化，请刷新后再保存")
 		}
-		input.ID = 1
-		input.Version++
-		if e := tx.Save(&input).Error; e != nil {
+		deliveryFee := old.DeliveryFee
+		if input.DeliveryFee != nil {
+			deliveryFee = *input.DeliveryFee
+		}
+		saved = m.ShopSetting{
+			ID:           1,
+			QuickCover:   input.QuickCover,
+			Name:         input.Name,
+			Announcement: input.Announcement,
+			Location:     input.Location,
+			Hours:        input.Hours,
+			Open:         input.Open,
+			DeliveryFee:  deliveryFee,
+			Version:      old.Version + 1,
+		}
+		if e := tx.Save(&saved).Error; e != nil {
 			return e
 		}
 		return tx.Create(&m.AdminAuditLog{AdminID: adminID, Action: "save_settings", ResourceID: "1"}).Error
 	})
-	return input, e
+	return saved, e
 }
 
 func (d *CatalogDao) Dashboard(ctx context.Context, summaryOnly bool) (map[string]any, error) {
@@ -213,19 +251,34 @@ func (d *CatalogDao) Dashboard(ctx context.Context, summaryOnly bool) (map[strin
 		TodayOrders int64
 		Pending     int64
 		Confirmed   int64
+		Ready       int64
 	}
 	inDay := "created_at >= ? AND created_at < ?"
 	query := d.Orm.WithContext(ctx).Model(&m.Order{}).
-		Where("("+inDay+") OR status IN ?", start, end, []string{"pending", "confirmed"}).
+		Where("("+inDay+") OR status IN ?", start, end, []string{"pending", "confirmed", "ready"}).
 		Select("COALESCE(SUM(CASE WHEN "+inDay+" AND paid = ? AND status <> ? THEN total ELSE 0 END), 0) AS revenue, "+
-			"COUNT(CASE WHEN "+inDay+" THEN 1 END) AS today_orders, "+
+			"COUNT(CASE WHEN "+inDay+" AND status <> ? THEN 1 END) AS today_orders, "+
 			"COUNT(CASE WHEN status = ? THEN 1 END) AS pending, "+
-			"COUNT(CASE WHEN status = ? THEN 1 END) AS confirmed",
-			start, end, true, "cancelled", start, end, "pending", "confirmed")
+			"COUNT(CASE WHEN status = ? THEN 1 END) AS confirmed, "+
+			"COUNT(CASE WHEN status = ? THEN 1 END) AS ready",
+			start, end, true, "cancelled", start, end, "cancelled", "pending", "confirmed", "ready")
 	if err := query.Scan(&metrics).Error; err != nil {
 		return nil, err
 	}
-	result := map[string]any{"revenue": metrics.Revenue, "todayOrders": metrics.TodayOrders, "pending": metrics.Pending, "confirmed": metrics.Confirmed}
+	var lowStock int64
+	if err := d.Orm.WithContext(ctx).Table("sys_product AS p").
+		Where("p.available = ? AND EXISTS (SELECT 1 FROM sys_product_sku AS s WHERE s.product_id = p.id AND s.active = ? AND s.stock <= ?)", true, true, 2).
+		Count(&lowStock).Error; err != nil {
+		return nil, err
+	}
+	result := map[string]any{
+		"revenue":     metrics.Revenue,
+		"todayOrders": metrics.TodayOrders,
+		"pending":     metrics.Pending,
+		"confirmed":   metrics.Confirmed,
+		"ready":       metrics.Ready,
+		"lowStock":    lowStock,
+	}
 	if summaryOnly {
 		return result, nil
 	}
@@ -254,13 +307,27 @@ func (d *CatalogDao) Dashboard(ctx context.Context, summaryOnly bool) (map[strin
 	return result, nil
 }
 
-func (d *CatalogDao) CreateImage(ctx context.Context, image *m.ProductImage) error {
-	return d.Orm.WithContext(ctx).Create(image).Error
+func (d *CatalogDao) CreateImage(ctx context.Context, image *m.ProductImage, adminID uint) error {
+	return utils.WithTransaction(ctx, d.Orm, func(tx *gorm.DB) error {
+		if err := tx.Create(image).Error; err != nil {
+			return err
+		}
+		if adminID != 0 {
+			return tx.Create(&m.AdminAuditLog{AdminID: adminID, Action: "upload_media", ResourceID: image.ID}).Error
+		}
+		return nil
+	})
 }
 
-func (d *CatalogDao) FindImage(ctx context.Context, id string) (m.ProductImage, error) {
+func (d *CatalogDao) FindImageFull(ctx context.Context, id string) (m.ProductImage, error) {
 	var image m.ProductImage
-	err := d.Orm.WithContext(ctx).First(&image, "id = ?", id).Error
+	err := d.Orm.WithContext(ctx).Select("id", "content_type", "data").First(&image, "id = ?", id).Error
+	return image, err
+}
+
+func (d *CatalogDao) FindImageCardMeta(ctx context.Context, id string) (m.ProductImage, error) {
+	var image m.ProductImage
+	err := d.Orm.WithContext(ctx).Select("id", "content_type", "thumbnail_content_type", "thumbnail_data").First(&image, "id = ?", id).Error
 	return image, err
 }
 

@@ -45,10 +45,6 @@ func (c *OrderController) Lookup(ctx *gin.Context) {
 func (c *OrderController) List(ctx *gin.Context) {
 	page, _ := strconv.Atoi(ctx.DefaultQuery("page", "1"))
 	size, _ := strconv.Atoi(ctx.DefaultQuery("size", "30"))
-	if page < 1 || size < 1 || size > 200 || len(ctx.Query("search")) > 100 {
-		api.Fail(ctx, 400, "分页参数不正确")
-		return
-	}
 	items, total, e := c.Service.List(ctx.Request.Context(), page, size, ctx.Query("status"), ctx.Query("search"))
 	if e != nil {
 		api.RespondError(ctx, e)
@@ -91,4 +87,17 @@ func (c *OrderController) CustomerOrder(ctx *gin.Context) {
 		return
 	}
 	api.Ok(ctx, order)
+}
+
+func (c *OrderController) CustomerCancel(ctx *gin.Context) {
+	customerID := ""
+	if account, ok := currentCustomer(ctx); ok {
+		customerID = account.ID
+	}
+	out, err := c.Service.CustomerCancel(ctx.Request.Context(), ctx.Param("id"), customerID, ctx.GetHeader("X-Order-Token"))
+	if err != nil {
+		api.RespondError(ctx, err)
+		return
+	}
+	api.Ok(ctx, out)
 }

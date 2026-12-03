@@ -32,15 +32,16 @@ type LoggerConfig struct {
 	MaxAge     int `mapstructure:"MaxAge"`
 }
 type ServerConfig struct {
-	Host         string   `mapstructure:"host"`
-	Port         string   `mapstructure:"port"`
-	Mode         string   `mapstructure:"mode"`
-	Timeout      int      `mapstructure:"timeout"`
-	AllowOrigins []string `mapstructure:"allow_origins"`
-	AllowOrigin  string   `mapstructure:"allow_origin"`
-	AllowMethods string   `mapstructure:"allow_methods"`
-	AllowHeaders string   `mapstructure:"allow_headers"`
-	CorsMaxAge   int      `mapstructure:"cors_max_age"`
+	Host           string   `mapstructure:"host"`
+	Port           string   `mapstructure:"port"`
+	Mode           string   `mapstructure:"mode"`
+	Timeout        int      `mapstructure:"timeout"`
+	AllowOrigins   []string `mapstructure:"allow_origins"`
+	AllowOrigin    string   `mapstructure:"allow_origin"`
+	AllowMethods   string   `mapstructure:"allow_methods"`
+	AllowHeaders   string   `mapstructure:"allow_headers"`
+	CorsMaxAge     int      `mapstructure:"cors_max_age"`
+	TrustedProxies []string `mapstructure:"trusted_proxies"`
 }
 type JWTConfig struct {
 	Secret    string   `mapstructure:"secret"`

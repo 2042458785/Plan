@@ -4,6 +4,8 @@ import (
 	"Boutique/src/api"
 	"Boutique/src/global"
 	"fmt"
+	"runtime/debug"
+
 	"github.com/gin-gonic/gin"
 )
 
@@ -13,7 +15,7 @@ func Recovery() gin.HandlerFunc {
 		defer func() {
 			if value := recover(); value != nil {
 				if global.Logger != nil {
-					global.Logger.Errorw("请求处理异常", "module", "middleware", "op", "Recovery", "err", fmt.Errorf("%v", value))
+					global.Logger.Errorw("请求处理异常", "module", "middleware", "op", "Recovery", "err", fmt.Errorf("%v", value), "stack", string(debug.Stack()))
 				}
 				api.Fail(c, 500, "服务处理异常，请稍后重试")
 			}

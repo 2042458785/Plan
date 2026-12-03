@@ -83,9 +83,19 @@ type UpdateOrderInput struct {
 	Paid    *bool  `json:"paid"`
 	Version uint64 `json:"version"`
 }
+type ShopSettingInput struct {
+	QuickCover   string `json:"quickCover"`
+	Name         string `json:"name"`
+	Announcement string `json:"announcement"`
+	Location     string `json:"location"`
+	Hours        string `json:"hours"`
+	Open         bool   `json:"open"`
+	DeliveryFee  *int64 `json:"deliveryFee"`
+	Version      uint64 `json:"version"`
+}
 type LoginInput struct {
 	Username string `json:"username" binding:"required,max=60"`
-	Password string `json:"password" binding:"required,max=200"`
+	Password string `json:"password" binding:"required,max=72"`
 }
 type OrderView struct {
 	Order

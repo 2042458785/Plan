@@ -54,6 +54,7 @@ type ShopSetting struct {
 	Location     string    `gorm:"size:300" json:"location"`
 	Hours        string    `gorm:"size:100" json:"hours"`
 	Open         bool      `gorm:"not null" json:"open"`
+	DeliveryFee  int64     `gorm:"not null;default:200" json:"deliveryFee"`
 	Version      uint64    `gorm:"not null;default:1" json:"version"`
 	UpdatedAt    time.Time `json:"-"`
 }

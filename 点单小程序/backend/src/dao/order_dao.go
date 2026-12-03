@@ -69,7 +69,7 @@ func (d *OrderDao) Create(ctx context.Context, input m.CreateOrderInput) (m.Orde
 		if input.Fulfillment == "delivery" {
 			order.Fulfillment = input.Fulfillment
 			order.Address = input.Address
-			order.DeliveryFee = m.DeliveryFeeCents
+			order.DeliveryFee = settings.DeliveryFee
 			order.Total = order.DeliveryFee
 		}
 		order.Number = "SU" + order.CreatedAt.Format("060102") + strings.ToUpper(order.ID[:12])
@@ -104,7 +104,7 @@ func (d *OrderDao) Create(ctx context.Context, input m.CreateOrderInput) (m.Orde
 			if updated.RowsAffected != 1 {
 				return api.Problem(409, "库存已变化，请重试")
 			}
-			order.Items = append(order.Items, m.OrderItem{ProductID: p.ID, SKUID: l.SKU.ID, Name: p.Name, Price: p.Price, Quantity: l.Quantity, Variant: l.Variant, Color: l.Color, Image: p.ImageForColor(l.Color)})
+			order.Items = append(order.Items, m.OrderItem{ProductID: p.ID, SKUID: l.SKU.ID, Name: p.Name, Price: p.Price, Quantity: l.Quantity, Variant: l.SKU.Variant, Color: l.SKU.Color, Image: p.ImageForColor(l.SKU.Color)})
 			order.Total += p.Price * int64(l.Quantity)
 			if e = tx.Create(&m.StockMovement{SKUID: l.SKU.ID, ProductID: p.ID, OrderID: order.ID, Delta: -l.Quantity, Reason: "order_created", BusinessKey: fmt.Sprintf("reserve:%s:%d:%d", order.ID, l.SKU.ID, i)}).Error; e != nil {
 				return e
@@ -149,9 +149,11 @@ func (d *OrderDao) List(ctx context.Context, page, size int, status, search stri
 	} else if status != "" && status != "all" {
 		q = q.Where("status = ?", status)
 	}
+	search = strings.TrimSpace(search)
 	if search != "" {
-		pattern := "%" + search + "%"
-		q = q.Where("number LIKE ? OR customer LIKE ? OR customer_id LIKE ? OR EXISTS (SELECT 1 FROM sys_order_item AS i WHERE i.order_id = sys_order.id AND i.name LIKE ?)", pattern, pattern, pattern, pattern)
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(search)
+		pattern := "%" + escaped + "%"
+		q = q.Where("number LIKE ? OR customer LIKE ? OR customer_id LIKE ? OR contact LIKE ? OR address LIKE ? OR EXISTS (SELECT 1 FROM sys_order_item AS i WHERE i.order_id = sys_order.id AND i.name LIKE ?)", pattern, pattern, pattern, pattern, pattern, pattern)
 	}
 	if e := q.Count(&total).Error; e != nil {
 		return nil, 0, e
@@ -178,45 +180,8 @@ func (d *OrderDao) Update(ctx context.Context, id string, input m.UpdateOrderInp
 				return api.Problem(409, "不允许的预约状态变更")
 			}
 			if input.Status == "cancelled" {
-				items := append([]m.OrderItem{}, order.Items...)
-				sort.Slice(items, func(i, j int) bool {
-					if items[i].ProductID == items[j].ProductID {
-						return items[i].SKUID < items[j].SKUID
-					}
-					return items[i].ProductID < items[j].ProductID
-				})
-				changed := map[string]bool{}
-				deleted := map[string]bool{}
-				for _, it := range items {
-					if deleted[it.ProductID] {
-						continue
-					}
-					if !changed[it.ProductID] {
-						var p m.Product
-						if e := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&p, "id = ?", it.ProductID).Error; e != nil {
-							if e == gorm.ErrRecordNotFound {
-								deleted[it.ProductID] = true
-								continue
-							}
-							return e
-						}
-						changed[it.ProductID] = true
-					}
-					var sku m.ProductSKU
-					if e := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&sku, it.SKUID).Error; e != nil {
-						return e
-					}
-					if e := tx.Model(&sku).Updates(map[string]any{"stock": gorm.Expr("stock + ?", it.Quantity), "version": gorm.Expr("version + 1")}).Error; e != nil {
-						return e
-					}
-					if e := tx.Create(&m.StockMovement{SKUID: it.SKUID, ProductID: it.ProductID, OrderID: order.ID, Delta: it.Quantity, Reason: "order_cancelled", BusinessKey: fmt.Sprintf("release:%s:%d", order.ID, it.ID)}).Error; e != nil {
-						return e
-					}
-				}
-				for pid := range changed {
-					if e := tx.Model(&m.Product{}).Where("id = ?", pid).UpdateColumn("version", gorm.Expr("version + 1")).Error; e != nil {
-						return e
-					}
+				if e := restockCancelledOrder(tx, order); e != nil {
+					return e
 				}
 			}
 			order.Status = input.Status
@@ -251,4 +216,92 @@ func (d *OrderDao) CustomerOrder(ctx context.Context, customerID, id string) (m.
 		return order, api.Problem(404, "预约不存在")
 	}
 	return order, err
+}
+
+func (d *OrderDao) CustomerCancel(ctx context.Context, id, customerID, token string) (m.OrderView, error) {
+	var result m.OrderView
+	e := utils.WithTransaction(ctx, d.Orm, func(tx *gorm.DB) error {
+		var order m.Order
+		if e := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Preload("Items").First(&order, "id = ?", id).Error; e != nil {
+			if e == gorm.ErrRecordNotFound {
+				return api.Problem(404, "预约不存在")
+			}
+			return e
+		}
+		if customerID != "" {
+			if order.CustomerID != customerID {
+				return api.Problem(404, "预约不存在")
+			}
+		} else if subtle.ConstantTimeCompare([]byte(token), []byte(order.LookupToken)) != 1 {
+			return api.Problem(404, "预约不存在")
+		}
+		if order.Status != "pending" {
+			return api.Problem(409, "仅待确认的预约支持自助取消，请联系商家处理")
+		}
+		if order.Paid {
+			return api.Problem(409, "已收款预约无法自助取消，请联系商家处理")
+		}
+		if e := restockCancelledOrder(tx, order); e != nil {
+			return e
+		}
+		order.Status = "cancelled"
+		order.Version++
+		if e := tx.Omit("Items").Save(&order).Error; e != nil {
+			return e
+		}
+		outToken := ""
+		if customerID == "" {
+			outToken = order.LookupToken
+		}
+		result = m.OrderView{Order: order, Token: outToken}
+		return nil
+	})
+	return result, e
+}
+
+func restockCancelledOrder(tx *gorm.DB, order m.Order) error {
+	items := append([]m.OrderItem{}, order.Items...)
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].ProductID == items[j].ProductID {
+			return items[i].SKUID < items[j].SKUID
+		}
+		return items[i].ProductID < items[j].ProductID
+	})
+	changed := map[string]bool{}
+	deleted := map[string]bool{}
+	for _, it := range items {
+		if deleted[it.ProductID] {
+			continue
+		}
+		if !changed[it.ProductID] {
+			var p m.Product
+			if e := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&p, "id = ?", it.ProductID).Error; e != nil {
+				if e == gorm.ErrRecordNotFound {
+					deleted[it.ProductID] = true
+					continue
+				}
+				return e
+			}
+			changed[it.ProductID] = true
+		}
+		var sku m.ProductSKU
+		if e := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&sku, it.SKUID).Error; e != nil {
+			if e == gorm.ErrRecordNotFound {
+				continue
+			}
+			return e
+		}
+		if e := tx.Model(&sku).Updates(map[string]any{"stock": gorm.Expr("stock + ?", it.Quantity), "version": gorm.Expr("version + 1")}).Error; e != nil {
+			return e
+		}
+		if e := tx.Create(&m.StockMovement{SKUID: it.SKUID, ProductID: it.ProductID, OrderID: order.ID, Delta: it.Quantity, Reason: "order_cancelled", BusinessKey: fmt.Sprintf("release:%s:%d", order.ID, it.ID)}).Error; e != nil {
+			return e
+		}
+	}
+	for pid := range changed {
+		if e := tx.Model(&m.Product{}).Where("id = ?", pid).UpdateColumn("version", gorm.Expr("version + 1")).Error; e != nil {
+			return e
+		}
+	}
+	return nil
 }

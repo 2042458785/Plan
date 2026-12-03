@@ -42,8 +42,20 @@ func (c *CatalogController) SaveProduct(ctx *gin.Context) {
 	}
 	api.Ok(ctx, out)
 }
+func (c *CatalogController) DeleteProduct(ctx *gin.Context) {
+	id := ctx.Param("id")
+	if id == "" || len(id) > 48 {
+		api.Fail(ctx, 400, "商品编号不正确")
+		return
+	}
+	if e := c.Service.DeleteProduct(ctx.Request.Context(), id, ctx.GetUint("adminID")); e != nil {
+		api.RespondError(ctx, e)
+		return
+	}
+	api.Ok(ctx, nil)
+}
 func (c *CatalogController) SaveSettings(ctx *gin.Context) {
-	var in m.ShopSetting
+	var in m.ShopSettingInput
 	if e := c.BuildRequest(api.BuildRequestOption{Ctx: ctx, DTO: &in}).GetError(); e != nil {
 		return
 	}
@@ -112,7 +124,7 @@ func (c *CatalogController) UploadImage(ctx *gin.Context) {
 		return
 	}
 	defer file.Close()
-	path, err := c.Service.UploadImage(ctx.Request.Context(), file)
+	path, err := c.Service.UploadImage(ctx.Request.Context(), file, ctx.GetUint("adminID"))
 	if err != nil {
 		api.RespondError(ctx, err)
 		return

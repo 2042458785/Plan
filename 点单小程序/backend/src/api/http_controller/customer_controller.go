@@ -19,21 +19,60 @@ func NewCustomerController(s *service.CustomerService) *CustomerController {
 	return &CustomerController{api.NewBaseApi(), s}
 }
 
+func CustomerTransportWithProxies(trustedProxies []string) gin.HandlerFunc {
+	trustedNets := make([]*net.IPNet, 0, len(trustedProxies))
+	trustedIPs := make([]net.IP, 0, len(trustedProxies))
+	for _, entry := range trustedProxies {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if _, ipNet, err := net.ParseCIDR(entry); err == nil {
+			trustedNets = append(trustedNets, ipNet)
+		} else if ip := net.ParseIP(entry); ip != nil {
+			trustedIPs = append(trustedIPs, ip)
+		}
+	}
+	isTrusted := func(ip net.IP) bool {
+		if ip == nil {
+			return false
+		}
+		if ip.IsLoopback() {
+			return true
+		}
+		for _, allowed := range trustedIPs {
+			if allowed.Equal(ip) {
+				return true
+			}
+		}
+		for _, ipNet := range trustedNets {
+			if ipNet.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	return func(ctx *gin.Context) {
+		peer, _, _ := net.SplitHostPort(ctx.Request.RemoteAddr)
+		peerIP := net.ParseIP(peer)
+		host := ctx.Request.Host
+		if name, _, err := net.SplitHostPort(host); err == nil {
+			host = name
+		}
+		trusted := isTrusted(peerIP)
+		host = strings.Trim(host, "[]")
+		localHost := host == "localhost" || (net.ParseIP(host) != nil && net.ParseIP(host).IsLoopback())
+		forwarded := ctx.GetHeader("X-Forwarded-Proto")
+		if ctx.Request.TLS == nil && !(trusted && (forwarded == "https" || (forwarded == "" && localHost))) {
+			api.Fail(ctx, 403, "请通过 HTTPS 使用顾客账号")
+			return
+		}
+		ctx.Next()
+	}
+}
+
 func CustomerTransport(ctx *gin.Context) {
-	peer, _, _ := net.SplitHostPort(ctx.Request.RemoteAddr)
-	host := ctx.Request.Host
-	if name, _, err := net.SplitHostPort(host); err == nil {
-		host = name
-	}
-	loopback := net.ParseIP(peer).IsLoopback()
-	host = strings.Trim(host, "[]")
-	localHost := host == "localhost" || net.ParseIP(host).IsLoopback()
-	forwarded := ctx.GetHeader("X-Forwarded-Proto")
-	if ctx.Request.TLS == nil && !(loopback && (forwarded == "https" || (forwarded == "" && localHost))) {
-		api.Fail(ctx, 403, "请通过 HTTPS 使用顾客账号")
-		return
-	}
-	ctx.Next()
+	CustomerTransportWithProxies(nil)(ctx)
 }
 
 func customerBearer(ctx *gin.Context) string {
@@ -65,11 +104,16 @@ func (c *CustomerController) Credentials(register bool) gin.HandlerFunc {
 		if c.BuildRequest(api.BuildRequestOption{Ctx: ctx, DTO: &input}).GetError() != nil {
 			return
 		}
-		authenticate := c.Service.Login
+		var (
+			account m.CustomerAccount
+			token   string
+			err     error
+		)
 		if register {
-			authenticate = c.Service.Register
+			account, token, err = c.Service.Register(ctx.Request.Context(), input)
+		} else {
+			account, token, err = c.Service.Login(ctx.Request.Context(), input, ctx.ClientIP())
 		}
-		account, token, err := authenticate(ctx.Request.Context(), input)
 		if err != nil {
 			api.RespondError(ctx, err)
 			return

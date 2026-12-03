@@ -3,12 +3,14 @@ package middleware
 import (
 	"Boutique/src/api"
 	"Boutique/src/config"
-	"github.com/gin-gonic/gin"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/gin-gonic/gin"
 )
 
 func CorsMiddleware(cfg *config.AppConfig) gin.HandlerFunc {
@@ -60,7 +62,8 @@ func SecurityHeaders() gin.HandlerFunc {
 		c.Header("X-Frame-Options", "DENY")
 		c.Header("Cache-Control", "no-store")
 		if c.Request.Method == http.MethodPost && c.Request.URL.Path == "/api/v1/admin/media" {
-			if !strings.HasPrefix(c.GetHeader("Content-Type"), "multipart/form-data;") {
+			mediaType, _, err := mime.ParseMediaType(c.GetHeader("Content-Type"))
+			if err != nil || mediaType != "multipart/form-data" {
 				api.Fail(c, 415, "请选择要上传的图片")
 				return
 			}
@@ -68,9 +71,22 @@ func SecurityHeaders() gin.HandlerFunc {
 			return
 		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
-		if c.Request.Method != "GET" && c.Request.Method != "HEAD" && c.Request.Method != "OPTIONS" && !strings.HasPrefix(c.GetHeader("Content-Type"), "application/json") {
-			api.Fail(c, 415, "请求需使用 application/json")
-			return
+		method := c.Request.Method
+		if method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions {
+			ct := strings.TrimSpace(c.GetHeader("Content-Type"))
+			allowEmpty := c.Request.ContentLength == 0 && (method == http.MethodDelete || strings.HasSuffix(c.Request.URL.Path, "/logout") || strings.HasSuffix(c.Request.URL.Path, "/cancel"))
+			if ct == "" {
+				if !allowEmpty {
+					api.Fail(c, 415, "请求需使用 application/json")
+					return
+				}
+			} else {
+				mediaType, _, err := mime.ParseMediaType(ct)
+				if err != nil || mediaType != "application/json" {
+					api.Fail(c, 415, "请求需使用 application/json")
+					return
+				}
+			}
 		}
 		c.Next()
 	}
@@ -81,9 +97,12 @@ type bucket struct {
 	updated time.Time
 }
 
+const rateLimitMaxEntries = 20000
+
 func RateLimit(cfg config.RateLimitConfig) gin.HandlerFunc {
 	var mu sync.Mutex
 	buckets := map[string]bucket{}
+	lastCleanup := time.Now()
 	return func(c *gin.Context) {
 		if !cfg.Enable {
 			c.Next()
@@ -91,7 +110,8 @@ func RateLimit(cfg config.RateLimitConfig) gin.HandlerFunc {
 		}
 		now := time.Now()
 		mu.Lock()
-		if len(buckets) > 10000 {
+		if len(buckets) > 10000 && now.Sub(lastCleanup) >= time.Minute {
+			lastCleanup = now
 			for key, b := range buckets {
 				if now.Sub(b.updated) > 10*time.Minute {
 					delete(buckets, key)
@@ -101,6 +121,19 @@ func RateLimit(cfg config.RateLimitConfig) gin.HandlerFunc {
 		key := c.ClientIP()
 		b, ok := buckets[key]
 		if !ok {
+			// 防止海量伪造 IP 无限撑爆内存
+			if len(buckets) >= rateLimitMaxEntries {
+				evicted := 0
+				for k, v := range buckets {
+					if now.Sub(v.updated) > time.Minute || evicted < 256 {
+						delete(buckets, k)
+						evicted++
+						if len(buckets) < rateLimitMaxEntries-256 {
+							break
+						}
+					}
+				}
+			}
 			b = bucket{float64(cfg.Capacity), now}
 		}
 		b.tokens += now.Sub(b.updated).Seconds() * cfg.Rate
