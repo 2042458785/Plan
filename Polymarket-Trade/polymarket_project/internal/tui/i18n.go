@@ -24,6 +24,8 @@ func (l Lang) ModeName(m execution.RunMode) string {
 		return l.T("全网只读采集(观察)", "Live Scanner (Observe)")
 	case execution.ModeManualPaper:
 		return l.T("手动指定双腿(模拟)", "Manual Pair (Paper)")
+	case execution.ModeLiveScan:
+		return l.T("实盘小额套利($50护栏)", "Live Arb ($50 Guard)")
 	case execution.ModeDemoArb:
 		return l.T("多腿套利演示(离线)", "Demo: Multi-Leg Arb")
 	case execution.ModeDemoLegging:
@@ -44,6 +46,9 @@ func (l Lang) ModeHelp(m execution.RunMode) string {
 	case execution.ModeManualPaper:
 		return l.T("手动指定两个互补市场（支持 Ctrl+F 纯 Go 搜索）和每对最低兑付，实盘盘口模拟双腿套利。",
 			"Manually pick two complementary markets (Ctrl+F pure-Go search) and payout floor for live paper execution.")
+	case execution.ModeLiveScan:
+		return l.T("真钱实盘模式：需环境变量 POLY_ENABLE_LIVE=true 及钱包/L2 凭证，支持 POLY_DRY_RUN=true 真实签名预演。",
+			"Real funds mode: requires POLY_ENABLE_LIVE=true + wallet/L2 env vars (supports POLY_DRY_RUN=true real EIP-712 dry run).")
 	case execution.ModeDemoArb:
 		return l.T("内置 0% 费率 NegRisk 三腿 + 1% 阈值双腿模拟行情，立即体验动态算量、并发成交与合并记账。",
 			"Offline demo with fluctuating 0%-fee 3-leg NegRisk & 1%-fee threshold books to verify parallel fills & merge PnL.")
@@ -100,6 +105,12 @@ func (l Lang) RejectLabel(code string) string {
 		return l.T("低于最小量", "<MIN_Q")
 	case "CAPITAL_LIMIT":
 		return l.T("超单笔限额", "CAP_LIM")
+	case "ADVISORY_EV":
+		return l.T("外部定价参考", "DATA_EV")
+	case "AI_RULE_RISK":
+		return l.T("AI规则预警", "AI_RISK")
+	case "NEWS_SHIELD":
+		return l.T("快讯防撞盾", "NEWS_BLK")
 	default:
 		return code
 	}

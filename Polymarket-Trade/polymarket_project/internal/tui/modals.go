@@ -48,6 +48,8 @@ type settingsModal struct {
 	enNRNo       bool
 	enNRConv     bool
 	enThresh     bool
+	enMaker      bool
+	enExtData    bool
 	focus        int
 	err          string
 }
@@ -70,6 +72,8 @@ func (m *Model) openSettingsModal() {
 		enNRNo:       c.Strategy.EnableNegRiskNo,
 		enNRConv:     c.Strategy.EnableNegRiskConvert,
 		enThresh:     c.Strategy.EnableThreshold,
+		enMaker:      c.Strategy.EnableMakerTaker,
+		enExtData:    c.Strategy.EnableExternalData,
 	}
 	m.activeModal = modalSettings
 }
@@ -300,6 +304,8 @@ func (m *Model) handleSettingsKey(msg tea.KeyPressMsg) {
 		m.engineCfg.Strategy.EnableNegRiskNo = st.enNRNo
 		m.engineCfg.Strategy.EnableNegRiskConvert = st.enNRConv
 		m.engineCfg.Strategy.EnableThreshold = st.enThresh
+		m.engineCfg.Strategy.EnableMakerTaker = st.enMaker
+		m.engineCfg.Strategy.EnableExternalData = st.enExtData
 		if m.engine != nil {
 			m.engine.HotUpdateParams(m.engineCfg.Strategy, m.engineCfg.Risk, st.observeOnly)
 		}
@@ -322,6 +328,10 @@ func (m *Model) handleSettingsKey(msg tea.KeyPressMsg) {
 			st.enNRConv = !st.enNRConv
 		case "4":
 			st.enThresh = !st.enThresh
+		case "5":
+			st.enMaker = !st.enMaker
+		case "6":
+			st.enExtData = !st.enExtData
 		}
 	default:
 		var target *string
@@ -361,8 +371,9 @@ func (m *Model) renderSettingsModal() string {
 		{l.T("固定份额 (0=动态)", "Fixed Shares (0=Dyn)"), st.fixedShares},
 		{l.T("日亏熔断 ($)", "Daily Loss Stop ($)"), "-$" + st.maxDailyLoss},
 		{l.T("只读观察模式 [←/→]", "Observe Only [←/→]"), fmt.Sprintf("< %t >", st.observeOnly)},
-		{l.T("策略开关 [1-4]", "Strategies [1-4]"), strings.Join([]string{
-			chk(st.enNRYes, "1:NR-Y"), chk(st.enNRNo, "2:NR-N"), chk(st.enNRConv, "3:CONV"), chk(st.enThresh, "4:MONO"),
+		{l.T("策略开关 [1-6]", "Strategies [1-6]"), strings.Join([]string{
+			chk(st.enNRYes, "1:NR-Y"), chk(st.enNRNo, "2:NR-N"), chk(st.enNRConv, "3:CONV"),
+			chk(st.enThresh, "4:MONO"), chk(st.enMaker, "5:MK0%"), chk(st.enExtData, "6:DATA"),
 		}, " ")},
 	}
 	rows := []string{styleDim.Render(l.T("热更新立即生效，不清空当前账本与持仓。", "Hot-applied live without resetting ledger or positions."))}

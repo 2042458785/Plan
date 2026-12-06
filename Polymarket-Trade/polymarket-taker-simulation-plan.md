@@ -1,49 +1,38 @@
-# Polymarket Pure-Go 套利与量化终端技术方案与验收 (v2.0)
+# Polymarket Pure-Go 套利与量化终端技术方案与验收 (v3.0)
 
-入口：`cd polymarket_project && go run .`。操作说明见 [README](README.md)。当前版本覆盖 **Phase 1 + Phase 2**（纯 Go 直连真实行情 + 多策略扫描 + 并发 FOK 模拟执行 + 彭博风格 TUI + JSONL 数据落盘）；不连接钱包、不提交真实链上订单。
+入口：`cd polymarket_project && go run .`（历史采集分析：`go run . --analyze`）。使用说明见 [README](README.md)。当前版本已完成 **Phase 1 + Phase 2 + Phase 3 全部核心模块**。
 
-## 架构与模块（零 Python / 零 MCP 热路径）
+## 模块总览（纯 Go 单二进制）
 
 ```text
-Polymarket-Trade/
-├── README.md
-├── polymarket-taker-simulation-plan.md   # 本技术方案与验收
-├── polymarket-trader-analysis.md         # @love_u_4ever 与 @balthazarpoly 链上研究
-└── polymarket_project/
-    ├── main.go                           # 入口：加载持久配置并启动 Bubble Tea v2
-    ├── go.mod / go.sum                   # 纯 Go 依赖 (Bubble Tea v2, Lip Gloss v2, gorilla/websocket, decimal)
-    └── internal/
-        ├── polymarket/                   # Gamma 事件发现与搜索、CLOB REST /books、CLOB WebSocket + RTT
-        ├── orderbook/                    # 线程安全内存订单簿（WS 增量不清空就绪态 + 纸面深度扣减）
-        ├── strategy/                     # Decimal 吃单与费率公式、动态最优份额求解、NegRisk / 阈值单调性扫描器
-        ├── execution/                    # 并发 FOK 执行器、多仓位账本、单腿自动平仓风控、日亏熔断与离线演示行情
-        ├── storage/                      # data/config.json、data/trades.jsonl、data/opportunities.jsonl 持久化
-        └── tui/                          # 启动配置页、4 区实时看板（机会榜+多腿深度+日志/成交表+护栏）与弹窗
+polymarket_project/
+├── main.go                    # 启动入口 + --analyze 离线采集统计 CLI
+└── internal/
+    ├── polymarket/            # Gamma 平衡事件发现（65% NegRisk + 35% 阈值/宏观/天气）、CLOB REST /books、WS + RTT
+    ├── orderbook/             # 线程安全实时内存订单簿 + 纸面深度扣减
+    ├── strategy/              # Decimal 吃单与公式扣费、动态最优份额、NR-YES / NR-NO / NR-CONV / MONO / MK-HYB(0% Maker)
+    ├── live/                  # 纯 Go secp256k1/keccak256 CLOB V2&V1 EIP-712 签名、L2 HMAC 鉴权、CTF & NegRiskAdapter ABI 编码
+    ├── feeds/                 # Binance 现货 + Deribit DVOL Black-Scholes 定价、Open-Meteo 天气高斯定价、RSS 快讯防撞盾
+    ├── advisor/               # 异步离线规则审计器（零成本 UMA 陷阱启发式 + 可选 OpenAI 兼容 LLM）
+    ├── execution/             # 并发 FOK / 两阶段 Maker-Taker 执行器、Paper & Live 路由、多仓位账本与日亏熔断
+    ├── storage/               # data/config.json、trades.jsonl、opportunities.jsonl 与 Telemetry 分析器
+    └── tui/                   # 彭博风格 4 区看板（机会榜 + 多腿深度 + 日志/成交/快讯AI 三标签 + 弹窗搜索/热调参数）
 ```
 
-## 核心策略与算账契约
+## Phase 3 核心工程实现
 
-1. **手续费公式**：采用 Polymarket 官方动态 Taker 公式 `C × feeRate × p × (1 - p)`（每档保留 5 位小数），费率直接读取 Gamma 实时 `feeSchedule`，未知费率市场一律拒绝参与。
-2. **NegRisk 完整事件安全门禁**：
-   - 严格剔除 `negRiskAugmented = true`、含 `negRiskOther` 占位符或存在未结算关闭腿的事件。
-   - 已官方结算为 `No`（`YesPayout == 0`）的淘汰腿安全移出概率单纯形，避免误杀活跃事件。
-   - 支持 **`NR-YES`**（全买 Yes 兑付 `$1`）、**`NR-NO`**（全买 No 兑付 `$(N-1)`）与 **`NR-CONV`**（买单腿 No 转换卖出其余 Yes 买盘）。
-3. **同事件阈值与互补配对 (`MONO`)**：仅在相同事件、相同结算源（`resolutionSource`）与相同截止日（`endDate`）下自动配对互补门槛（`< X` vs `>= X`）或单调阶梯（`>= X` Yes + `>= Y` No，最低兑付 ≥ `$1`）。
-4. **动态最优份额与费率标注**：遍历各腿累计深度断点与资金上限，自动求解净收益最大且满足单腿 ≥ `$1` 与 `minOrderSize` 的份额；若毛利为正但扣费转负，显式标出 `FEE_ERASED_EDGE`（提示 `$0` 费率 Maker 机会）。
-5. **并发执行与单腿风控**：多腿并发提交 FOK；部分成交立即反向 FOK 平仓并记录平仓损益、触发冷却及日亏熔断。
+1. **Maker-Taker 0% 费率混合引擎 (`MK-HYB`)**：针对被 Taker 费率吞噬的近失机会，在高费率或宽点差腿挂 `POST_ONLY` 限价单（\$0 Maker 费），仅当被动腿真实成交后再并发 FOK 吃其余腿；超时无成本撤单，避免提前承担单腿敞口。
+2. **纯 Go 实盘签名与链上合约层 (`internal/live/`)**：
+   - 支持 **CLOB V2**（`CTFExchange V2: 0xE111180000d2663C0091e4f400237545B87B996B`、`NegRiskCTFExchange V2: 0xe2222d279d744050d28e00520010520000310F59`、`version: "2"`）与 **CLOB V1** 兼容。
+   - 纯 Go `secp256k1` + `LegacyKeccak256` 签名与 ECDSA 公钥恢复自检，完整实现 `POLY_SIGNATURE` L2 Base64-URL HMAC-SHA256 鉴权与 `POST /order`、`POST /orders`、`DELETE /order`、`DELETE /cancel-all`。
+   - 内置 Gnosis CTF `mergePositions`（selector `0x9e7212ad`）与 `NegRiskAdapter.convertPositions` / `mergePositions` 精确 ABI 编码与 `eth_call` 预检。
+   - **安全硬护栏**：默认未武装，必须环境变量 `POLY_ENABLE_LIVE=true` 才允许解锁，支持 `POLY_DRY_RUN=true` 本地真签名预演与单腿金额硬上限（`POLY_MAX_ORDER_USD`）。
+3. **外部硬数据与风控护盾 (`internal/feeds/`, `internal/advisor/`)**：
+   - 后台异步运行（严禁进入订单簿热路径）：Binance/Deribit 现货+IV、Open-Meteo 天气预报、RSS 突发快讯 90 秒防穿仓撤单盾、离线 UMA 结算陷阱规则审计。
 
-## v2.0 验收记录
+## 验收与置信度边界
 
-| 验证项 | 实测结果 |
-| --- | --- |
-| `go vet` + `go test -race` | `internal/orderbook`、`internal/strategy`、`internal/execution`、`internal/tui` 全部通过竞态测试，`go build` 通过 |
-| 离线多腿套利演示 | `TestDemoArbExecutesAndRealizesProfit` 验证 0% 费率 3 腿 NegRisk 并发成交、原子模拟合并与正收益入账 |
-| 离线单腿风控演示 | `TestDemoLeggingUnwindsAndTripsCircuitBreaker` 验证第 3 腿 FOK 失败后自动平仓、记录滑点亏损并触发日亏熔断 |
-| 真实 Polymarket 12 秒生产探针 | `POLYMARKET_LIVE_TEST=1` 直连实测：`WS=true`、`Events=36`、`CleanNR=22`、`Books=278/486`、`Quoted=25`。最接近套利为 `Fed Decision in March?`（5 腿 `NR-NO`，成本 `$20.046` 兑付 `$20.00`，毛差 `-10.0 bps` / 净差 `-23.0 bps`） |
-
-## 尚未完成（Phase 3 路线图）
-
-1. **真实行情正价差连续捕获验证**：需在 `全网只读采集` / `全网扫描套利(模拟)` 下连续运行并分析 `data/opportunities.jsonl` 与 `data/trades.jsonl`。
-2. **`$50` 实盘执行层**：接入 Polygon 钱包私钥（环境变量/加密 keystore）、CLOB L1/L2 鉴权与 EIP-712 批量下单（`POST /orders`）、链上 `CTF.mergePositions` 与 `NegRiskAdapter.convertPositions`。
-3. **Maker-Taker / 轻量做市模式**：利用 `$0` Maker 费率捕获标黄的 `FEE_ERASED_EDGE` 机会。
-4. **外部定价数据与异步 AI 插件**：NOAA 天气 / Binance 现货 / Deribit 期权定价对比、Tree News / X 突发快讯防穿仓撤单，以及异步 AI 结算规则审计与跨盘口配对发现。
+- **高置信度已验证**：全部 6 个 Go 测试包（`orderbook`、`strategy`、`live`、`feeds`、`execution`、`tui`）通过 `go vet` 与 `go test -race`；EIP-712 V2/V1 签名公钥恢复、L2 HMAC 头、CTF/NegRisk ABI selector、Maker-Taker 解锁 `FEE_ERASED_EDGE`、离线并发成交与单腿熔断、以及真实 Polymarket 生产行情 22 秒端到端探针均通过。
+- **仍需用户本机环境实测（不可替代）**：
+  1. 真实钱包私钥与 Polymarket L2 API 凭证的实盘下单（建议先配 `POLY_DRY_RUN=true` 跑通，再用 \$50 小额实测）。
+  2. 连续多小时/多天挂机采集 `data/opportunities.jsonl`，统计特定时间段内正价差出现频率、持续时长与 Maker 成交率。

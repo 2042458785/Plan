@@ -34,9 +34,9 @@ type Model struct {
 	width, height int
 	selectedOpp   int
 	selectedLeg   int
-	focusPane     int // 0=scanner, 1=book, 2=logs/trades
-	showTradesTab bool
-	activeModal   modalKind
+	focusPane   int // 0=scanner, 1=book, 2=logs/trades/intel
+	bottomTab   int // 0=logs, 1=trades, 2=news/ai/feeds
+	activeModal modalKind
 	search        searchModal
 	settings      settingsModal
 	cachedFrame   tea.View
@@ -192,7 +192,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "l", "L":
 		m.toggleLang()
 	case "t", "T":
-		m.showTradesTab = !m.showTradesTab
+		m.bottomTab = (m.bottomTab + 1) % 3
 	case "ctrl+f", "/":
 		m.openSearchModal()
 	case "s", "S":

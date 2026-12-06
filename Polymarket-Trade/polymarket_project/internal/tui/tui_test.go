@@ -58,10 +58,15 @@ func TestLaunchpadAndDashboardRenderCleanly(t *testing.T) {
 		t.Fatalf("dashboard missing expected panels:\n%s", dash)
 	}
 
-	// Toggle Trades tab via T key.
+	// Toggle Trades tab and News/AI Intel tab via T key.
 	_, _ = m.Update(tea.KeyPressMsg{Text: "t", Code: 't'})
-	if !m.showTradesTab {
-		t.Fatalf("expected T key to toggle trades tab")
+	if m.bottomTab != 1 {
+		t.Fatalf("expected first T key to switch to trades tab (1), got %d", m.bottomTab)
+	}
+	_ = m.View()
+	_, _ = m.Update(tea.KeyPressMsg{Text: "t", Code: 't'})
+	if m.bottomTab != 2 {
+		t.Fatalf("expected second T key to switch to news/ai intel tab (2), got %d", m.bottomTab)
 	}
 	_ = m.View()
 

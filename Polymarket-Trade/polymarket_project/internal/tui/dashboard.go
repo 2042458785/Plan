@@ -43,11 +43,15 @@ func (m *Model) renderDashboard() string {
 
 	var execTitle string
 	var execRows []string
-	if m.showTradesTab {
-		execTitle = l.T("成交明细剖析 [T切回日志]", "TRADE FORENSICS [T: Logs]")
+	switch m.bottomTab {
+	case 1:
+		execTitle = l.T("成交明细剖析 [T切快讯/AI]", "TRADE FORENSICS [T: News/AI]")
 		execRows = m.renderTradeRows(leftW-2, bottomH-2)
-	} else {
-		execTitle = l.T("关键执行与风控日志 [T看成交表]", "EXECUTION & RISK LOG [T: Trades]")
+	case 2:
+		execTitle = l.T("快讯防撞盾 / AI规则审计 / 外部定价 [T切日志]", "NEWS SHIELD / AI AUDIT / FEEDS [T: Logs]")
+		execRows = m.renderIntelRows(leftW-2, bottomH-2)
+	default:
+		execTitle = l.T("关键执行与风控日志 [T切成交表]", "EXECUTION & RISK LOG [T: Trades]")
 		execRows = m.renderLogRows(leftW-2, bottomH-2)
 	}
 	execPane := drawBox(execTitle, execRows, leftW, bottomH, m.activeModal == modalNone && m.focusPane == 2)
@@ -130,9 +134,9 @@ func (m *Model) renderScannerRows(width, height int) []string {
 
 	// Row 1: compact telemetry banner
 	stats := fmt.Sprintf(
-		l.T("事件:%d (NR:%d 增广略:%d 阈值:%d) | 已报价:%d | 毛正(Maker):%s | 可执行:%s",
-			"Ev:%d (NR:%d AugSkip:%d Mono:%d) | Quoted:%d | Raw+:%s | Exec:%s"),
-		sc.EventsTotal, sc.NegRiskClean, sc.NegRiskAugmented, sc.ThresholdPairs,
+		l.T("事件:%d (NR:%d 阈值:%d MK0%%:%d 外部:%d) | 报价:%d | 毛正:%s | 可执行:%s",
+			"Ev:%d (NR:%d Mono:%d MK0%%:%d Data:%d) | Q:%d | Raw+:%s | Exec:%s"),
+		sc.EventsTotal, sc.NegRiskClean, sc.ThresholdPairs, sc.MakerCandidates, sc.DataSignals,
 		sc.Evaluated,
 		styleYellow.Render(fmt.Sprintf("%d", sc.RawPositive)),
 		styleGreen.Render(fmt.Sprintf("%d", sc.Executable)),
@@ -284,6 +288,9 @@ func (m *Model) renderBookRows(width, height int) []string {
 		if lg.Side == "sell" {
 			sideTag = styleRed.Render("S")
 		}
+		if lg.IsMaker {
+			sideTag = styleAccent.Render("M0%")
+		}
 		label := fmt.Sprintf("%s %s %s", sideTag, lg.Outcome, lg.Market.DisplayLabel())
 		bidStr, askStr, vwapStr, depStr := "--", "--", "--", "--"
 		if len(lg.Book.Bids) > 0 {
@@ -420,6 +427,56 @@ func (m *Model) renderTradeRows(width, height int) []string {
 		out = append(out, row)
 	}
 	return out
+}
+
+func (m *Model) renderIntelRows(width, height int) []string {
+	l := m.lp.lang
+	s := m.snap
+	var rows []string
+
+	// Row 1: Live Binance/Deribit Crypto Spot + IV Banner + News Shield counter
+	var spotParts []string
+	for _, sym := range []string{"BTC", "ETH", "SOL"} {
+		if q, ok := s.CryptoQuotes[sym]; ok {
+			spotParts = append(spotParts, fmt.Sprintf("%s:$%.0f(IV%.0f%%)", sym, q.Spot, q.AnnualIV*100))
+		}
+	}
+	spotLine := l.T("外部定价源: 等待刷新...", "External Feeds: loading...")
+	if len(spotParts) > 0 {
+		spotLine = strings.Join(spotParts, "  ")
+	}
+	if s.ActiveShields > 0 {
+		spotLine += "  " + styleRed.Render(fmt.Sprintf(l.T("[快讯盾:%d]", "[SHIELD:%d]"), s.ActiveShields))
+	}
+	rows = append(rows, styleAccent.Render(trunc(spotLine, width)))
+
+	// Show AI / Heuristic Rule Audit findings first
+	for _, af := range s.AuditFindings {
+		if len(rows) >= height {
+			break
+		}
+		st := styleYellow
+		if af.Severity == "HIGH" {
+			st = styleRed
+		}
+		rows = append(rows, st.Render(trunc(fmt.Sprintf("[%s:%s] %s — %s", af.Source, af.Severity, af.EventSlug, af.Summary), width)))
+	}
+
+	// Show recent RSS / News headlines
+	for _, ni := range s.NewsItems {
+		if len(rows) >= height {
+			break
+		}
+		prefix := styleDim.Render("[NEWS] ")
+		if len(ni.MatchedSlugs) > 0 {
+			prefix = styleYellow.Render("[MATCH] ")
+		}
+		rows = append(rows, prefix+trunc(ni.Title, width-8))
+	}
+	if len(rows) == 1 {
+		rows = append(rows, styleDim.Render(l.T("暂无规则风险警告或突发快讯（后台每 45 秒自动巡检）", "No rule warnings or breaking headlines yet (polled every 45s)")))
+	}
+	return rows
 }
 
 func (m *Model) renderPortfolioRows(width int) []string {

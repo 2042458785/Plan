@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"Polymarket/internal/execution"
+	"Polymarket/internal/live"
 	"Polymarket/internal/storage"
 	"Polymarket/internal/strategy"
 
@@ -17,6 +18,7 @@ var allModes = []execution.RunMode{
 	execution.ModeScanPaper,
 	execution.ModeScanObserve,
 	execution.ModeManualPaper,
+	execution.ModeLiveScan,
 	execution.ModeDemoArb,
 	execution.ModeDemoLegging,
 }
@@ -52,6 +54,8 @@ type launchpad struct {
 	enNRNo        bool
 	enNRConv      bool
 	enThresh      bool
+	enMaker       bool
+	enExtData     bool
 	manualSlugA   string
 	manualYesA    bool
 	manualSlugB   string
@@ -75,6 +79,8 @@ func newLaunchpad(cfg storage.UserConfig) launchpad {
 		enNRNo:       cfg.EnableNegRiskNo,
 		enNRConv:     cfg.EnableNegRiskConvert,
 		enThresh:     cfg.EnableThreshold,
+		enMaker:      cfg.EnableMakerTaker,
+		enExtData:    cfg.EnableExternalData,
 		manualSlugA:  cfg.ManualSlugA,
 		manualYesA:   strings.EqualFold(cfg.ManualOutcomeA, "Yes"),
 		manualSlugB:  cfg.ManualSlugB,
@@ -201,6 +207,10 @@ func (lp *launchpad) handleKey(msg tea.KeyPressMsg) {
 			lp.enNRConv = !lp.enNRConv
 		case "4":
 			lp.enThresh = !lp.enThresh
+		case "5":
+			lp.enMaker = !lp.enMaker
+		case "6":
+			lp.enExtData = !lp.enExtData
 		}
 		return
 	}
@@ -269,6 +279,8 @@ func (lp *launchpad) toUserConfig() storage.UserConfig {
 		EnableNegRiskNo:      lp.enNRNo,
 		EnableNegRiskConvert: lp.enNRConv,
 		EnableThreshold:      lp.enThresh,
+		EnableMakerTaker:     lp.enMaker,
+		EnableExternalData:   lp.enExtData,
 		ManualSlugA:          lp.manualSlugA,
 		ManualOutcomeA:       outA,
 		ManualSlugB:          lp.manualSlugB,
@@ -343,6 +355,8 @@ func (lp *launchpad) buildEngineConfig() (execution.EngineConfig, error) {
 			EnableNegRiskNo:      lp.enNRNo,
 			EnableNegRiskConvert: lp.enNRConv,
 			EnableThreshold:      lp.enThresh,
+			EnableMakerTaker:     lp.enMaker,
+			EnableExternalData:   lp.enExtData,
 			MaxTradeUSD:          maxTrade,
 			MinEdgeBps:           minEdge,
 			FixedShares:          fixedQ,
@@ -410,12 +424,14 @@ func (lp *launchpad) render(width, height int) string {
 			label = l.T("日亏熔断线 (USD)", "Daily Loss Stop ($)")
 			val = "-$" + lp.maxDailyLoss
 		case lfStrats:
-			label = l.T("启用策略 [1-4 开关]", "Strategies [1-4]")
+			label = l.T("启用策略 [1-6 开关]", "Strategies [1-6]")
 			val = strings.Join([]string{
-				chk(lp.enNRYes, "1:NR-YES"),
-				chk(lp.enNRNo, "2:NR-NO"),
-				chk(lp.enNRConv, "3:NR-CONV"),
+				chk(lp.enNRYes, "1:NR-Y"),
+				chk(lp.enNRNo, "2:NR-N"),
+				chk(lp.enNRConv, "3:CONV"),
 				chk(lp.enThresh, "4:MONO"),
+				chk(lp.enMaker, "5:MK0%"),
+				chk(lp.enExtData, "6:DATA"),
 			}, " ")
 		case lfManualA:
 			label = l.T("市场 A [Ctrl+F搜索]", "Market A [Ctrl+F]")
@@ -448,6 +464,9 @@ func (lp *launchpad) render(width, height int) string {
 		}
 		if f == lfMode {
 			rows = append(rows, "  "+styleDim.Render(trunc(l.ModeHelp(lp.mode()), boxW-6)))
+			if lp.mode() == execution.ModeLiveScan {
+				rows = append(rows, "  "+styleYellow.Render(l.T("实盘凭证状态: ", "Live Env: ")+live.LoadFromEnv().StatusSummary()))
+			}
 		}
 	}
 
