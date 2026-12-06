@@ -5,8 +5,10 @@ go 1.26.2
 require (
 	charm.land/bubbletea/v2 v2.0.9
 	charm.land/lipgloss/v2 v2.0.0
+	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.3.0
 	github.com/gorilla/websocket v1.5.3
 	github.com/shopspring/decimal v1.4.0
+	golang.org/x/crypto v0.31.0
 )
 
 require (
