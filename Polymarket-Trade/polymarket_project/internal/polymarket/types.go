@@ -50,6 +50,7 @@ type Market struct {
 	NoRefPrice       decimal.Decimal `json:"no_ref_price"`
 	EndDate          string          `json:"end_date"`
 	ResolutionSource string          `json:"resolution_source"`
+	Description      string          `json:"description"`
 	RulesFingerprint string          `json:"rules_fingerprint"`
 	YesPayout        *decimal.Decimal `json:"yes_payout,omitempty"`
 	NoPayout         *decimal.Decimal `json:"no_payout,omitempty"`

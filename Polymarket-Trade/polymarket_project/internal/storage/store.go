@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"bufio"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -11,7 +13,7 @@ import (
 // UserConfig stores persisted user preferences across terminal restarts.
 type UserConfig struct {
 	Language             string `json:"language"` // "zh" or "en"
-	Mode                 string `json:"mode"`     // "scan_paper", "scan_observe", "manual_paper", "demo_arb", "demo_leg"
+	Mode                 string `json:"mode"`     // "scan_paper", "scan_observe", "manual_paper", "live_scan", "demo_arb", "demo_leg"
 	Capital              string `json:"capital"`
 	MaxTradeUSD          string `json:"max_trade_usd"`
 	MinEdgeBps           string `json:"min_edge_bps"`
@@ -22,6 +24,8 @@ type UserConfig struct {
 	EnableNegRiskNo      bool   `json:"enable_negrisk_no"`
 	EnableNegRiskConvert bool   `json:"enable_negrisk_convert"`
 	EnableThreshold      bool   `json:"enable_threshold"`
+	EnableMakerTaker     bool   `json:"enable_maker_taker"`
+	EnableExternalData   bool   `json:"enable_external_data"`
 	ManualSlugA          string `json:"manual_slug_a"`
 	ManualOutcomeA       string `json:"manual_outcome_a"`
 	ManualSlugB          string `json:"manual_slug_b"`
@@ -43,6 +47,8 @@ func DefaultUserConfig() UserConfig {
 		EnableNegRiskNo:      true,
 		EnableNegRiskConvert: true,
 		EnableThreshold:      true,
+		EnableMakerTaker:     true,
+		EnableExternalData:   true,
 		ManualOutcomeA:       "No",
 		ManualOutcomeB:       "No",
 		ManualPayout:         "1",
@@ -132,4 +138,63 @@ func (s *Store) appendJSONL(filename string, record any) error {
 	defer f.Close()
 	_, err = f.Write(line)
 	return err
+}
+
+// TelemetryReport summarizes recorded opportunities.jsonl and trades.jsonl for quantitative review.
+type TelemetryReport struct {
+	OppSamples     int
+	PositiveOpps   int
+	FeeErasedOpps  int
+	MakerOpps      int
+	BestNetEdgeBps float64
+	BestEvent      string
+	TradeRecords   int
+}
+
+// AnalyzeTelemetry scans data/opportunities.jsonl and data/trades.jsonl and returns a summary report.
+func (s *Store) AnalyzeTelemetry() (TelemetryReport, error) {
+	rep := TelemetryReport{BestNetEdgeBps: -99999}
+	if f, err := os.Open(filepath.Join(s.dir, "opportunities.jsonl")); err == nil {
+		defer f.Close()
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		for sc.Scan() {
+			var row struct {
+				Data struct {
+					Kind         string  `json:"kind"`
+					EventTitle   string  `json:"event_title"`
+					NetEdgeBps   float64 `json:"net_edge_bps,string"`
+					RejectReason string  `json:"reject_reason"`
+					Executable   bool    `json:"executable"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(sc.Bytes(), &row) != nil {
+				continue
+			}
+			rep.OppSamples++
+			if row.Data.Executable {
+				rep.PositiveOpps++
+			}
+			if row.Data.RejectReason == "FEE_ERASED_EDGE" {
+				rep.FeeErasedOpps++
+			}
+			if row.Data.Kind == "MK-HYB" {
+				rep.MakerOpps++
+			}
+			if row.Data.NetEdgeBps > rep.BestNetEdgeBps {
+				rep.BestNetEdgeBps = row.Data.NetEdgeBps
+				rep.BestEvent = fmt.Sprintf("[%s] %s", row.Data.Kind, row.Data.EventTitle)
+			}
+		}
+	}
+	if f, err := os.Open(filepath.Join(s.dir, "trades.jsonl")); err == nil {
+		defer f.Close()
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			if len(sc.Bytes()) > 2 {
+				rep.TradeRecords++
+			}
+		}
+	}
+	return rep, nil
 }

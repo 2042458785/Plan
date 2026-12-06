@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"Polymarket/internal/advisor"
+	"Polymarket/internal/feeds"
 	"Polymarket/internal/polymarket"
 	"Polymarket/internal/strategy"
 
@@ -17,6 +19,7 @@ const (
 	ModeScanPaper   RunMode = "scan_paper"
 	ModeScanObserve RunMode = "scan_observe"
 	ModeManualPaper RunMode = "manual_paper"
+	ModeLiveScan    RunMode = "live_scan"
 	ModeDemoArb     RunMode = "demo_arb"
 	ModeDemoLegging RunMode = "demo_leg"
 )
@@ -45,7 +48,7 @@ type EngineConfig struct {
 	ObserveOnly  bool
 }
 
-// OrderRequest is a normalized single-leg FOK order sent to an Executor (Paper or Live CLOB).
+// OrderRequest is a normalized single-leg order sent to an Executor (Paper or Live CLOB).
 type OrderRequest struct {
 	RequestID string
 	Token     string
@@ -56,6 +59,7 @@ type OrderRequest struct {
 	Limit     decimal.Decimal
 	FeeRate   decimal.Decimal
 	MinSize   decimal.Decimal
+	NegRisk   bool
 }
 
 // OrderReceipt is the atomic execution result for one leg.
@@ -78,6 +82,8 @@ type OrderReceipt struct {
 // Executor abstracts order routing so Paper and Live CLOB EIP-712 share identical strategy/risk code.
 type Executor interface {
 	SubmitFOK(ctx context.Context, req OrderRequest) (OrderReceipt, error)
+	SubmitPostOnly(ctx context.Context, req OrderRequest) (OrderReceipt, error)
+	CancelAll(ctx context.Context) error
 }
 
 // Position represents an open hedged multi-leg bundle held until settlement or merge.
@@ -155,4 +161,9 @@ type EngineSnapshot struct {
 	CooldownUntil     time.Time
 	LastScanAt        time.Time
 	TelemetryDir      string
+	LiveStatus        string
+	CryptoQuotes      map[string]feeds.CryptoQuote
+	NewsItems         []feeds.NewsItem
+	ActiveShields     int
+	AuditFindings     []advisor.AuditFinding
 }

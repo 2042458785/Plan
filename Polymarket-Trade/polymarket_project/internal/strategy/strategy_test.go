@@ -112,6 +112,12 @@ func TestThresholdDiscoveryAndFeeErasedFlag(t *testing.T) {
 	if opp.RejectReason != "FEE_ERASED_EDGE" {
 		t.Fatalf("expected FEE_ERASED_EDGE, got %s (gross=%s net=%s)", opp.RejectReason, opp.GrossProfit, opp.NetProfit)
 	}
+
+	// Maker-Taker ($0 Maker fee) must unlock this FEE_ERASED_EDGE opportunity into an executable positive-edge opp!
+	mk, ok := EvaluateMakerTaker(opp, decimal.NewFromInt(50), decimal.NewFromInt(5))
+	if !ok || !mk.Executable || !mk.NetProfit.IsPositive() {
+		t.Fatalf("expected Maker-Taker to unlock fee-erased pair into positive edge, got ok=%t opp=%+v", ok, mk)
+	}
 }
 
 func TestComplementaryBoxOfficeThresholdPair(t *testing.T) {

@@ -119,3 +119,62 @@ func (p *PaperExecutor) SubmitFOK(ctx context.Context, req OrderRequest) (OrderR
 		LatencyMS: time.Since(started).Milliseconds(),
 	}, nil
 }
+
+// SubmitPostOnly conservatively simulates a $0-fee passive Maker order.
+// It ONLY fills if a subsequent live ask drops to/below Limit OR a live public trade prints at/through Limit!
+func (p *PaperExecutor) SubmitPostOnly(ctx context.Context, req OrderRequest) (OrderReceipt, error) {
+	started := time.Now()
+	// Check post-only invariant: buy limit must start strictly below current best ask.
+	snap, ok := p.books.Snapshot(req.Token)
+	if !ok || !snap.Ready {
+		return OrderReceipt{RequestID: req.RequestID, Token: req.Token, Slug: req.Slug, Outcome: req.Outcome, Side: req.Side, Reason: "BOOK_NOT_READY"}, nil
+	}
+	if req.Side == "buy" && len(snap.Asks) > 0 && !req.Limit.LessThan(snap.Asks[0].Price) {
+		return OrderReceipt{RequestID: req.RequestID, Token: req.Token, Slug: req.Slug, Outcome: req.Outcome, Side: req.Side, Reason: "POST_ONLY_WOULD_CROSS"}, nil
+	}
+
+	// Wait up to ctx deadline (typically 1.5s-2.5s) for real market trade-through.
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return OrderReceipt{
+				RequestID: req.RequestID, Token: req.Token, Slug: req.Slug, Outcome: req.Outcome, Side: req.Side,
+				Filled: false, Reason: "MAKER_REST_TIMEOUT_CANCELLED", LatencyMS: time.Since(started).Milliseconds(),
+			}, nil
+		case <-ticker.C:
+			cur, ok := p.books.Snapshot(req.Token)
+			if !ok {
+				continue
+			}
+			crossed := false
+			if req.Side == "buy" && len(cur.Asks) > 0 && cur.Asks[0].Price.LessThanOrEqual(req.Limit) {
+				crossed = true
+			}
+			if !crossed {
+				for _, tr := range p.books.RecentTrades(8) {
+					if tr.Token == req.Token && tr.ReceivedAt.After(started) {
+						if req.Side == "buy" && tr.Price.LessThanOrEqual(req.Limit) {
+							crossed = true
+							break
+						}
+					}
+				}
+			}
+			if crossed {
+				notional := req.Shares.Mul(req.Limit)
+				return OrderReceipt{
+					RequestID: req.RequestID, Token: req.Token, Slug: req.Slug, Outcome: req.Outcome, Side: req.Side,
+					Filled: true, Shares: req.Shares, Notional: notional,
+					Fees: decimal.Zero, // $0 Maker fee!
+					AvgPrice: req.Limit,
+					Fills:    []strategy.FillLevel{{Price: req.Limit, Shares: req.Shares, Fee: decimal.Zero}},
+					Reason:   "MAKER_FILLED_0_FEE", LatencyMS: time.Since(started).Milliseconds(),
+				}, nil
+			}
+		}
+	}
+}
+
+func (p *PaperExecutor) CancelAll(context.Context) error { return nil }

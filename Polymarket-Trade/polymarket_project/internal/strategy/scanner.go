@@ -26,6 +26,8 @@ type Config struct {
 	EnableNegRiskNo      bool
 	EnableNegRiskConvert bool
 	EnableThreshold      bool
+	EnableMakerTaker     bool
+	EnableExternalData   bool
 	MaxTradeUSD          decimal.Decimal
 	MinEdgeBps           decimal.Decimal
 	FixedShares          decimal.Decimal // 0 = dynamic optimal sizing
@@ -33,16 +35,18 @@ type Config struct {
 
 // ScanSummary holds the ranked live opportunities and aggregate metrics for one scan cycle.
 type ScanSummary struct {
-	EventsTotal       int
-	NegRiskClean      int
-	NegRiskAugmented  int
-	ThresholdPairs    int
-	BooksReady        int
-	BooksTotal        int
-	Evaluated         int
-	RawPositive       int // Gross profit > 0 before fees (signals Maker opportunity!)
-	Executable        int
-	Opportunities     []Opportunity
+	EventsTotal      int
+	NegRiskClean     int
+	NegRiskAugmented int
+	ThresholdPairs   int
+	MakerCandidates  int
+	DataSignals      int
+	BooksReady       int
+	BooksTotal       int
+	Evaluated        int
+	RawPositive      int // Gross profit > 0 before fees (signals Maker opportunity!)
+	Executable       int
+	Opportunities    []Opportunity
 }
 
 // Scanner coordinates all configured arbitrage detectors against the shared in-memory OrderBook Manager.
@@ -51,11 +55,54 @@ type Scanner struct {
 	events         []polymarket.Event
 	thresholdPairs []ThresholdPair
 	manualPairs    []ManualPair
+	aiPairs        []ManualPair
+	externalOpps   []Opportunity
+	riskFlags      map[string]string // eventSlug -> warning (e.g. UMA dispute risk)
+	killSwitch     map[string]string // eventSlug -> breaking news shield reason
 	cfg            Config
 }
 
 func NewScanner(cfg Config) *Scanner {
-	return &Scanner{cfg: cfg}
+	return &Scanner{
+		cfg:        cfg,
+		riskFlags:  make(map[string]string),
+		killSwitch: make(map[string]string),
+	}
+}
+
+// Events returns a snapshot of the currently monitored events.
+func (s *Scanner) Events() []polymarket.Event {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]polymarket.Event(nil), s.events...)
+}
+
+// SetExternalOpportunities updates external hard-data pricing signals (Binance/Deribit Crypto, Open-Meteo Weather).
+func (s *Scanner) SetExternalOpportunities(opps []Opportunity) {
+	s.mu.Lock()
+	s.externalOpps = append([]Opportunity(nil), opps...)
+	s.mu.Unlock()
+}
+
+// SetAIRiskFlags updates event-level resolution risk flags and AI-discovered logical pairs asynchronously.
+func (s *Scanner) SetAIRiskFlags(flags map[string]string, pairs []ManualPair) {
+	s.mu.Lock()
+	s.riskFlags = make(map[string]string, len(flags))
+	for k, v := range flags {
+		s.riskFlags[k] = v
+	}
+	s.aiPairs = append([]ManualPair(nil), pairs...)
+	s.mu.Unlock()
+}
+
+// SetKillSwitch activates or clears a news-driven adverse-selection shield on affected event slugs.
+func (s *Scanner) SetKillSwitch(blocked map[string]string) {
+	s.mu.Lock()
+	s.killSwitch = make(map[string]string, len(blocked))
+	for k, v := range blocked {
+		s.killSwitch[k] = v
+	}
+	s.mu.Unlock()
 }
 
 // UpdateConfig hot-updates strategy parameters without dropping active books or positions.
@@ -135,6 +182,16 @@ func (s *Scanner) Evaluate(books *orderbook.Manager, availableCash decimal.Decim
 	events := s.events
 	thrPairs := s.thresholdPairs
 	manualPairs := s.manualPairs
+	aiPairs := s.aiPairs
+	extOpps := s.externalOpps
+	riskFlags := make(map[string]string, len(s.riskFlags))
+	for k, v := range s.riskFlags {
+		riskFlags[k] = v
+	}
+	killSwitch := make(map[string]string, len(s.killSwitch))
+	for k, v := range s.killSwitch {
+		killSwitch[k] = v
+	}
 	cfg := s.cfg
 	s.mu.RUnlock()
 
@@ -152,6 +209,7 @@ func (s *Scanner) Evaluate(books *orderbook.Manager, availableCash decimal.Decim
 	}
 
 	var opps []Opportunity
+	var baseForMaker []Opportunity
 
 	// 1. NegRisk Events
 	for _, ev := range events {
@@ -165,6 +223,7 @@ func (s *Scanner) Evaluate(books *orderbook.Manager, availableCash decimal.Decim
 				res := EvaluateNegRisk(ev, books, cfg.EnableNegRiskYes, cfg.EnableNegRiskNo, cfg.EnableNegRiskConvert,
 					maxCap, cfg.MinEdgeBps, cfg.FixedShares)
 				opps = append(opps, res...)
+				baseForMaker = append(baseForMaker, res...)
 			}
 		}
 	}
@@ -172,12 +231,17 @@ func (s *Scanner) Evaluate(books *orderbook.Manager, availableCash decimal.Decim
 	// 2. Auto-discovered Threshold / Monotonicity pairs
 	if cfg.EnableThreshold {
 		for _, tp := range thrPairs {
-			opps = append(opps, EvaluateThresholdPair(tp, books, maxCap, cfg.MinEdgeBps, cfg.FixedShares))
+			o := EvaluateThresholdPair(tp, books, maxCap, cfg.MinEdgeBps, cfg.FixedShares)
+			opps = append(opps, o)
+			baseForMaker = append(baseForMaker, o)
 		}
 	}
 
-	// 3. Manual Pairs
-	for _, mp := range manualPairs {
+	// 3. Manual & AI-discovered logical pairs
+	allPairs := make([]ManualPair, 0, len(manualPairs)+len(aiPairs))
+	allPairs = append(allPairs, manualPairs...)
+	allPairs = append(allPairs, aiPairs...)
+	for _, mp := range allPairs {
 		tokA := mp.MarketA.TokenFor(mp.OutcomeA)
 		tokB := mp.MarketB.TokenFor(mp.OutcomeB)
 		snapA, _ := books.Snapshot(tokA)
@@ -189,13 +253,50 @@ func (s *Scanner) Evaluate(books *orderbook.Manager, availableCash decimal.Decim
 		id := fmt.Sprintf("pair:%s:%s:%s:%s", mp.MarketA.Slug, mp.OutcomeA, mp.MarketB.Slug, mp.OutcomeB)
 		title := mp.MarketA.DisplayLabel() + " + " + mp.MarketB.DisplayLabel()
 		opp := EvaluateCandidate(id, KindManualPair, mp.MarketA.EventSlug, title,
-			fmt.Sprintf("Manual %s(%s) + %s(%s) >= $%s", mp.MarketA.Slug, mp.OutcomeA, mp.MarketB.Slug, mp.OutcomeB, mp.PayoutFloor.StringFixed(2)),
+			fmt.Sprintf("Pair %s(%s) + %s(%s) >= $%s", mp.MarketA.Slug, mp.OutcomeA, mp.MarketB.Slug, mp.OutcomeB, mp.PayoutFloor.StringFixed(2)),
 			legs, mp.PayoutFloor, maxCap, cfg.MinEdgeBps, cfg.FixedShares)
 		opps = append(opps, opp)
+		baseForMaker = append(baseForMaker, opp)
 	}
 
-	// Filter out pure waiting-book entries if there are active priced ones, or keep them at the bottom.
-	for _, o := range opps {
+	// 4. Maker-Taker $0-Fee Hybrid Opportunities (unlocks FEE_ERASED_EDGE & tight spreads!)
+	if cfg.EnableMakerTaker {
+		for _, base := range baseForMaker {
+			if base.Executable {
+				continue // Pure Taker already executable, no need to rest Maker
+			}
+			if mk, ok := EvaluateMakerTaker(base, maxCap, cfg.MinEdgeBps); ok {
+				summary.MakerCandidates++
+				opps = append(opps, mk)
+			}
+		}
+	}
+
+	// 5. External Hard-Data Pricing Signals (Binance/Deribit Crypto + Open-Meteo Weather)
+	if cfg.EnableExternalData && len(extOpps) > 0 {
+		for _, eo := range extOpps {
+			summary.DataSignals++
+			opps = append(opps, eo)
+		}
+	}
+
+	// Apply AI Rule Risk Flags & Breaking-News Kill-Switch Protection!
+	for i := range opps {
+		o := &opps[i]
+		if note, ok := riskFlags[o.EventSlug]; ok && note != "" {
+			o.RiskNote = "AI:" + note
+			if o.Executable {
+				o.Executable = false
+				o.RejectReason = "AI_RULE_RISK"
+			}
+		}
+		if reason, ok := killSwitch[o.EventSlug]; ok && reason != "" {
+			o.RiskNote = "NEWS:" + reason
+			if o.Executable {
+				o.Executable = false
+				o.RejectReason = "NEWS_SHIELD"
+			}
+		}
 		if o.RejectReason != "WAITING_BOOK" && o.RejectReason != "EMPTY_SIDE" {
 			summary.Evaluated++
 		}

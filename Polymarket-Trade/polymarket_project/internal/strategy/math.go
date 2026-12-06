@@ -25,17 +25,22 @@ const (
 	KindNegRiskConvert Kind = "NR-CONV"
 	KindThreshold      Kind = "MONO"
 	KindManualPair     Kind = "PAIR"
+	KindMakerTaker     Kind = "MK-HYB"
+	KindDataCrypto     Kind = "DATA-CR"
+	KindDataWeather    Kind = "DATA-WX"
 )
 
 // LegSpec describes one required leg of a multi-leg arbitrage trade.
 type LegSpec struct {
-	Market   polymarket.Market
-	Outcome  string // "Yes" or "No"
-	Token    string
-	Side     string // "buy" or "sell"
-	Book     orderbook.BookSnapshot
-	Sweep    SweepResult
-	MinOrder decimal.Decimal
+	Market     polymarket.Market
+	Outcome    string // "Yes" or "No"
+	Token      string
+	Side       string // "buy" or "sell"
+	IsMaker    bool   // true = POST_ONLY passive limit order ($0 Maker fee!)
+	MakerPrice decimal.Decimal
+	Book       orderbook.BookSnapshot
+	Sweep      SweepResult
+	MinOrder   decimal.Decimal
 }
 
 // SweepResult is the exact decimal execution cost/proceeds of sweeping a book side for Shares.
@@ -83,6 +88,8 @@ type Opportunity struct {
 	GrossEdgeBps  decimal.Decimal `json:"gross_edge_bps"`
 	MaxExecutable decimal.Decimal `json:"max_executable"`
 	FeeRateMax    decimal.Decimal `json:"fee_rate_max"`
+	FairProb      decimal.Decimal `json:"fair_prob,omitempty"` // For DATA-CR / DATA-WX external fair-value models
+	RiskNote      string          `json:"risk_note,omitempty"` // AI rule audit warning or News kill-switch note
 	Executable    bool            `json:"executable"`
 	RejectReason  string          `json:"reject_reason"`
 }

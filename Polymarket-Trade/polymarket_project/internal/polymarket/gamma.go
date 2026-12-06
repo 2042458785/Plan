@@ -174,7 +174,7 @@ func parseRawMarket(rm rawMarket, ev *rawEvent) (Market, bool) {
 		MinOrderSize:     minSize,
 		FeeRate:          feeRate,
 		FeeKnown:         feeKnown,
-		AcceptingOrders:  rm.AcceptingOrders && !rm.Closed && rm.Active && rm.EnableOrderBook && rm.Version != "v2",
+		AcceptingOrders:  rm.AcceptingOrders && !rm.Closed && rm.Active && rm.EnableOrderBook,
 		Closed:           rm.Closed,
 		NegRisk:          rm.NegRisk,
 		NegRiskMarketID:  rm.NegRiskMarketID,
@@ -185,6 +185,7 @@ func parseRawMarket(rm rawMarket, ev *rawEvent) (Market, bool) {
 		NoRefPrice:       noRef,
 		EndDate:          rm.EndDate,
 		ResolutionSource: rm.ResolutionSource,
+		Description:      rm.Description,
 		RulesFingerprint: rulesHash(rm.Question, rm.Description, rm.ResolutionSource, rm.EndDate),
 		YesPayout:        yesPayout,
 		NoPayout:         noPayout,
@@ -337,32 +338,59 @@ func (c *GammaClient) DiscoverEvents(ctx context.Context, maxEvents, maxTokens i
 		return ev.NegRisk && !ev.NegRiskAugmented && activeLegs(ev) >= 2
 	}
 
-	sort.SliceStable(candidates, func(i, j int) bool {
-		ci, cj := isCleanNegRisk(candidates[i]), isCleanNegRisk(candidates[j])
-		if ci != cj {
-			return ci
+	var negRiskCands, otherCands []Event
+	for _, ev := range candidates {
+		if isCleanNegRisk(ev) {
+			negRiskCands = append(negRiskCands, ev)
+		} else {
+			otherCands = append(otherCands, ev)
 		}
-		fi, fj := eventFee(candidates[i]), eventFee(candidates[j])
-		if !fi.Equal(fj) {
-			return fi.LessThan(fj) // 0.00 Geopolitics first, then 0.01, then 0.05!
-		}
-		li, lj := activeLegs(candidates[i]), activeLegs(candidates[j])
-		compactI, compactJ := li <= 6, lj <= 6
-		if compactI != compactJ {
-			return compactI
-		}
-		return candidates[i].Volume24h.GreaterThan(candidates[j].Volume24h)
-	})
+	}
 
+	sortEvents := func(list []Event) {
+		sort.SliceStable(list, func(i, j int) bool {
+			fi, fj := eventFee(list[i]), eventFee(list[j])
+			if !fi.Equal(fj) {
+				return fi.LessThan(fj) // 0.00 Geopolitics first, then 0.01, then 0.05!
+			}
+			li, lj := activeLegs(list[i]), activeLegs(list[j])
+			compactI, compactJ := li <= 6, lj <= 6
+			if compactI != compactJ {
+				return compactI
+			}
+			return list[i].Volume24h.GreaterThan(list[j].Volume24h)
+		})
+	}
+	sortEvents(negRiskCands)
+	sortEvents(otherCands)
+
+	// Balanced universe: up to 65% clean NegRisk events + up to 35% threshold/crypto/weather multi-market events!
+	nrQuota := maxEvents * 65 / 100
+	if nrQuota < 1 {
+		nrQuota = maxEvents
+	}
 	selected := make([]Event, 0, maxEvents)
 	tokenCount := 0
-	for _, ev := range candidates {
-		needed := activeLegs(ev) * 2
-		if len(selected) >= maxEvents || (tokenCount+needed > maxTokens && len(selected) > 0) {
-			break
+	addFrom := func(list []Event, limit int) {
+		added := 0
+		for _, ev := range list {
+			if added >= limit || len(selected) >= maxEvents {
+				break
+			}
+			needed := activeLegs(ev) * 2
+			if tokenCount+needed > maxTokens && len(selected) > 0 {
+				continue
+			}
+			selected = append(selected, ev)
+			tokenCount += needed
+			added++
 		}
-		selected = append(selected, ev)
-		tokenCount += needed
+	}
+	addFrom(negRiskCands, nrQuota)
+	addFrom(otherCands, maxEvents-len(selected))
+	// Fill any unused budget with remaining NegRisk events.
+	if len(selected) < maxEvents && len(negRiskCands) > nrQuota {
+		addFrom(negRiskCands[nrQuota:], maxEvents-len(selected))
 	}
 	return selected, nil
 }

@@ -8,6 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"Polymarket/internal/advisor"
+	"Polymarket/internal/feeds"
+	"Polymarket/internal/live"
 	"Polymarket/internal/orderbook"
 	"Polymarket/internal/polymarket"
 	"Polymarket/internal/storage"
@@ -28,27 +31,35 @@ type Engine struct {
 	paper   *PaperExecutor
 	store   *storage.Store
 	ws      *polymarket.WSClient
+	crypto  *feeds.CryptoPricer
+	weather *feeds.WeatherPricer
+	news    *feeds.NewsShield
+	auditor *advisor.RuleAuditor
+	liveCfg live.Config
 
-	mu           sync.RWMutex
-	phase        string
-	paused       bool
-	observeOnly  bool
-	riskCfg      RiskConfig
-	cooldowns    map[string]time.Time
-	globalCool   time.Time
-	logs         []LogEntry
-	lastScan     strategy.ScanSummary
-	lastScanAt   time.Time
-	oppsSeen     int
-	nearMissSeen int
-	lastNearLog  map[string]time.Time
-	executing    atomic.Bool
-	tradeSeq     atomic.Uint64
-	scanTrigger  chan struct{}
-	views        chan EngineSnapshot
+	mu            sync.RWMutex
+	phase         string
+	paused        bool
+	observeOnly   bool
+	riskCfg       RiskConfig
+	cooldowns     map[string]time.Time
+	globalCool    time.Time
+	logs          []LogEntry
+	lastScan      strategy.ScanSummary
+	lastScanAt    time.Time
+	oppsSeen      int
+	nearMissSeen  int
+	lastNearLog   map[string]time.Time
+	cryptoQuotes  map[string]feeds.CryptoQuote
+	auditFindings []advisor.AuditFinding
+	executing     atomic.Bool
+	tradeSeq      atomic.Uint64
+	scanTrigger   chan struct{}
+	views         chan EngineSnapshot
 }
 
 func NewEngine(cfg EngineConfig, store *storage.Store) *Engine {
+	liveCfg := live.LoadFromEnv()
 	e := &Engine{
 		cfg:         cfg,
 		gamma:       polymarket.NewGammaClient(),
@@ -56,6 +67,11 @@ func NewEngine(cfg EngineConfig, store *storage.Store) *Engine {
 		scanner:     strategy.NewScanner(cfg.Strategy),
 		ledger:      NewLedger(cfg.Risk.InitialCapital),
 		store:       store,
+		crypto:      feeds.NewCryptoPricer(),
+		weather:     feeds.NewWeatherPricer(),
+		news:        feeds.NewNewsShield(),
+		auditor:     advisor.NewRuleAuditor(),
+		liveCfg:     liveCfg,
 		phase:       "STARTING",
 		observeOnly: cfg.ObserveOnly || cfg.Mode == ModeScanObserve,
 		riskCfg:     cfg.Risk,
@@ -162,8 +178,24 @@ func (e *Engine) Run(ctx context.Context) {
 		go e.runDemoFeed(ctx, e.cfg.Mode == ModeDemoLegging)
 	case ModeManualPaper:
 		go e.runManualLiveFeed(ctx)
+	case ModeLiveScan:
+		liveExec, err := NewLiveExecutor(e.liveCfg)
+		if err != nil {
+			e.addLog("ERR", "LIVE", fmt.Sprintf("Live mode blocked: %v", err))
+			e.mu.Lock()
+			e.phase = "FEED_ERROR"
+			e.observeOnly = true
+			e.mu.Unlock()
+			e.publishView()
+			return
+		}
+		e.exec = liveExec
+		e.addLog("WARN", "LIVE", fmt.Sprintf("Live Executor armed: %s", e.liveCfg.StatusSummary()))
+		go e.runAutoScanLiveFeed(ctx)
+		go e.runPhase3Sidecars(ctx)
 	default:
 		go e.runAutoScanLiveFeed(ctx)
+		go e.runPhase3Sidecars(ctx)
 	}
 
 	scanTicker := time.NewTicker(250 * time.Millisecond)
@@ -377,36 +409,94 @@ func (e *Engine) executeOpportunity(ctx context.Context, opp strategy.Opportunit
 	e.addLog("INFO", "SIGNAL", fmt.Sprintf("[%s] %s | Q=%s NetEdge=%sbps EstPnL=$%s",
 		opp.Kind, opp.Summary, opp.Shares.String(), opp.NetEdgeBps.StringFixed(1), opp.NetProfit.StringFixed(4)))
 
-	// Parallel FOK submission across all legs (no sequential RTT waste!).
-	receipts := make([]OrderReceipt, len(opp.Legs))
-	var wg sync.WaitGroup
-	execCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
-	defer cancel()
-
-	for i, leg := range opp.Legs {
-		wg.Add(1)
-		go func(idx int, lg strategy.LegSpec) {
-			defer wg.Done()
-			req := OrderRequest{
-				RequestID: fmt.Sprintf("%s-L%d", tradeID, idx+1),
-				Token:     lg.Token,
-				Slug:      lg.Market.Slug,
-				Outcome:   lg.Outcome,
-				Side:      lg.Side,
-				Shares:    opp.Shares,
-				Limit:     lg.Sweep.LimitPrice,
-				FeeRate:   lg.Market.FeeRate,
-				MinSize:   lg.MinOrder,
-			}
-			rec, err := e.exec.SubmitFOK(execCtx, req)
-			if err != nil {
-				rec.Filled = false
-				rec.Reason = err.Error()
-			}
-			receipts[idx] = rec
-		}(i, leg)
+	// Check if this is a Maker-Taker ($0 Maker fee) hybrid opportunity.
+	makerIdx := -1
+	for i, lg := range opp.Legs {
+		if lg.IsMaker {
+			makerIdx = i
+			break
+		}
 	}
-	wg.Wait()
+
+	receipts := make([]OrderReceipt, len(opp.Legs))
+	if makerIdx >= 0 {
+		// Stage 1: Submit POST_ONLY passive Maker leg ($0 fee!).
+		mlg := opp.Legs[makerIdx]
+		mCtx, mCancel := context.WithTimeout(ctx, 2200*time.Millisecond)
+		mReq := OrderRequest{
+			RequestID: fmt.Sprintf("%s-M%d", tradeID, makerIdx+1),
+			Token:     mlg.Token, Slug: mlg.Market.Slug, Outcome: mlg.Outcome,
+			Side: mlg.Side, Shares: opp.Shares, Limit: mlg.MakerPrice,
+			FeeRate: decimal.Zero, MinSize: mlg.MinOrder, NegRisk: mlg.Market.NegRisk,
+		}
+		mRec, err := e.exec.SubmitPostOnly(mCtx, mReq)
+		mCancel()
+		if err != nil {
+			mRec.Filled = false
+			mRec.Reason = err.Error()
+		}
+		receipts[makerIdx] = mRec
+		if !mRec.Filled {
+			e.addLog("INFO", "MAKER", fmt.Sprintf("%s Maker leg %s @%s cancelled (%s)", tradeID, mlg.Market.DisplayLabel(), mlg.MakerPrice.StringFixed(3), mRec.Reason))
+			e.mu.Lock()
+			e.cooldowns[opp.ID] = time.Now().Add(4 * time.Second)
+			e.mu.Unlock()
+			return
+		}
+		e.addLog("FILL", "MAKER", fmt.Sprintf("%s Maker leg filled @%s (0%% fee)! Firing %d Taker legs...", tradeID, mRec.AvgPrice.StringFixed(3), len(opp.Legs)-1))
+
+		// Stage 2: Maker leg filled -> fire remaining legs concurrently via FOK Taker!
+		var wg sync.WaitGroup
+		tCtx, tCancel := context.WithTimeout(ctx, 900*time.Millisecond)
+		defer tCancel()
+		for i, leg := range opp.Legs {
+			if i == makerIdx {
+				continue
+			}
+			wg.Add(1)
+			go func(idx int, lg strategy.LegSpec) {
+				defer wg.Done()
+				req := OrderRequest{
+					RequestID: fmt.Sprintf("%s-T%d", tradeID, idx+1),
+					Token:     lg.Token, Slug: lg.Market.Slug, Outcome: lg.Outcome,
+					Side: lg.Side, Shares: opp.Shares, Limit: lg.Sweep.LimitPrice,
+					FeeRate: lg.Market.FeeRate, MinSize: lg.MinOrder, NegRisk: lg.Market.NegRisk,
+				}
+				rec, err := e.exec.SubmitFOK(tCtx, req)
+				if err != nil {
+					rec.Filled = false
+					rec.Reason = err.Error()
+				}
+				receipts[idx] = rec
+			}(i, leg)
+		}
+		wg.Wait()
+	} else {
+		// Pure Taker Arb: Parallel FOK submission across all legs (no sequential RTT waste!).
+		var wg sync.WaitGroup
+		execCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+		defer cancel()
+
+		for i, leg := range opp.Legs {
+			wg.Add(1)
+			go func(idx int, lg strategy.LegSpec) {
+				defer wg.Done()
+				req := OrderRequest{
+					RequestID: fmt.Sprintf("%s-L%d", tradeID, idx+1),
+					Token:     lg.Token, Slug: lg.Market.Slug, Outcome: lg.Outcome,
+					Side: lg.Side, Shares: opp.Shares, Limit: lg.Sweep.LimitPrice,
+					FeeRate: lg.Market.FeeRate, MinSize: lg.MinOrder, NegRisk: lg.Market.NegRisk,
+				}
+				rec, err := e.exec.SubmitFOK(execCtx, req)
+				if err != nil {
+					rec.Filled = false
+					rec.Reason = err.Error()
+				}
+				receipts[idx] = rec
+			}(i, leg)
+		}
+		wg.Wait()
+	}
 
 	var filled, failed []OrderReceipt
 	for _, r := range receipts {
@@ -432,7 +522,7 @@ func (e *Engine) executeOpportunity(ctx context.Context, opp strategy.Opportunit
 
 	// Case 2: All legs filled -> Book merged/converted profit OR held hedged position!
 	if len(failed) == 0 {
-		isInstantMerge := opp.Kind == strategy.KindNegRiskYes || opp.Kind == strategy.KindNegRiskNo || opp.Kind == strategy.KindNegRiskConvert
+		isInstantMerge := opp.Kind == strategy.KindNegRiskYes || opp.Kind == strategy.KindNegRiskNo || opp.Kind == strategy.KindNegRiskConvert || opp.Kind == strategy.KindMakerTaker
 		payoutTotal := opp.PayoutPerUnit.Mul(opp.Shares)
 		var rec TradeRecord
 		if isInstantMerge {
@@ -519,6 +609,12 @@ func (e *Engine) publishView() {
 		wsStatus = e.ws.Status()
 	}
 	logsCopy := append([]LogEntry(nil), e.logs...)
+	cryptoCopy := make(map[string]feeds.CryptoQuote, len(e.cryptoQuotes))
+	for k, v := range e.cryptoQuotes {
+		cryptoCopy[k] = v
+	}
+	auditCopy := append([]advisor.AuditFinding(nil), e.auditFindings...)
+	shields := e.news.ActiveShields()
 	snap := EngineSnapshot{
 		Mode:              e.cfg.Mode,
 		Phase:             e.phase,
@@ -533,6 +629,11 @@ func (e *Engine) publishView() {
 		NearMissSeen:      e.nearMissSeen,
 		CooldownUntil:     e.globalCool,
 		LastScanAt:        e.lastScanAt,
+		LiveStatus:        e.liveCfg.StatusSummary(),
+		CryptoQuotes:      cryptoCopy,
+		NewsItems:         e.news.RecentItems(15),
+		ActiveShields:     len(shields),
+		AuditFindings:     auditCopy,
 	}
 	if e.store != nil {
 		snap.TelemetryDir = e.store.Dir()
@@ -549,6 +650,89 @@ func (e *Engine) publishView() {
 		select {
 		case e.views <- snap:
 		default:
+		}
+	}
+}
+
+// runPhase3Sidecars runs asynchronous external hard-data pricing (Binance/Deribit + Open-Meteo),
+// breaking-news kill-switch shield, and offline AI resolution-rule auditing without ever touching hot-path latency.
+func (e *Engine) runPhase3Sidecars(ctx context.Context) {
+	// Wait briefly for initial event discovery to populate.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(3 * time.Second):
+	}
+
+	runData := func() {
+		events := e.scanner.Events()
+		if len(events) == 0 {
+			return
+		}
+		fctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		quotes := e.crypto.FetchQuotes(fctx)
+		if len(quotes) > 0 {
+			e.mu.Lock()
+			e.cryptoQuotes = quotes
+			e.mu.Unlock()
+		}
+		cfg := e.scanner.Config()
+		extOpps := feeds.EvaluateCryptoFairValue(events, e.books, quotes, cfg.MaxTradeUSD, cfg.MinEdgeBps)
+		wxOpps := feeds.EvaluateWeatherFairValue(fctx, e.weather, events, e.books)
+		extOpps = append(extOpps, wxOpps...)
+		e.scanner.SetExternalOpportunities(extOpps)
+		e.triggerScan()
+	}
+
+	runNewsAndAudit := func(doAudit bool) {
+		events := e.scanner.Events()
+		if len(events) == 0 {
+			return
+		}
+		nctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		e.news.PollOnce(nctx, events)
+		shields := e.news.ActiveShields()
+		e.scanner.SetKillSwitch(shields)
+		if len(shields) > 0 {
+			_ = e.exec.CancelAll(nctx)
+			e.addLog("WARN", "NEWS", fmt.Sprintf("News Kill-Switch active on %d event(s); passive orders cancelled", len(shields)))
+		}
+		if doAudit {
+			flags, findings := e.auditor.AuditEvents(nctx, events)
+			e.scanner.SetAIRiskFlags(flags, nil)
+			e.mu.Lock()
+			e.auditFindings = findings
+			e.mu.Unlock()
+			if len(findings) > 0 {
+				e.addLog("INFO", "AUDIT", fmt.Sprintf("Rule audit complete: %d warning(s), %d high-risk blocked (LLM=%t)",
+					len(findings), len(flags), e.auditor.LLMEnabled()))
+			}
+		}
+		e.triggerScan()
+	}
+
+	go runData()
+	go runNewsAndAudit(true)
+
+	dataTick := time.NewTicker(25 * time.Second)
+	newsTick := time.NewTicker(45 * time.Second)
+	auditTick := time.NewTicker(10 * time.Minute)
+	defer dataTick.Stop()
+	defer newsTick.Stop()
+	defer auditTick.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-dataTick.C:
+			go runData()
+		case <-newsTick.C:
+			go runNewsAndAudit(false)
+		case <-auditTick.C:
+			go runNewsAndAudit(true)
 		}
 	}
 }

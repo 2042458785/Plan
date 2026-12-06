@@ -109,12 +109,13 @@ func TestLiveSmoke(t *testing.T) {
 		Strategy: strategy.Config{
 			EnableNegRiskYes: true, EnableNegRiskNo: true,
 			EnableNegRiskConvert: true, EnableThreshold: true,
-			MaxTradeUSD: decimal.NewFromInt(15),
+			EnableMakerTaker: true, EnableExternalData: true,
+			MaxTradeUSD: decimal.NewFromInt(25),
 			MinEdgeBps:  decimal.NewFromInt(10),
 		},
 		Risk: RiskConfig{
 			InitialCapital:   decimal.NewFromInt(50),
-			MaxTradeUSD:      decimal.NewFromInt(15),
+			MaxTradeUSD:      decimal.NewFromInt(25),
 			MinEdgeBps:       decimal.NewFromInt(10),
 			MaxDailyLoss:     decimal.NewFromInt(5),
 			MaxOpenPositions: 5,
@@ -122,7 +123,7 @@ func TestLiveSmoke(t *testing.T) {
 		ObserveOnly: true,
 	}
 	eng := NewEngine(cfg, store)
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 22*time.Second)
 	defer cancel()
 	go eng.Run(ctx)
 
@@ -130,15 +131,16 @@ func TestLiveSmoke(t *testing.T) {
 	for {
 		select {
 		case <-ctx.Done():
-			t.Logf("LIVE PROBE SUMMARY: WS=%t RTT=%dms Events=%d CleanNR=%d AugNR=%d Threshold=%d Books=%d/%d Quoted=%d RawPos=%d Exec=%d",
+			t.Logf("LIVE PROBE SUMMARY: WS=%t RTT=%dms Events=%d CleanNR=%d AugNR=%d Threshold=%d Maker0%%=%d ExtData=%d Books=%d/%d Quoted=%d RawPos=%d Exec=%d News=%d Audits=%d CryptoQuotes=%d",
 				last.WS.Connected, last.WS.RTTMS, last.Scan.EventsTotal, last.Scan.NegRiskClean,
-				last.Scan.NegRiskAugmented, last.Scan.ThresholdPairs, last.Scan.BooksReady, last.Scan.BooksTotal,
-				last.Scan.Evaluated, last.Scan.RawPositive, last.Scan.Executable)
-			for i := 0; i < min(5, len(last.Scan.Opportunities)); i++ {
+				last.Scan.NegRiskAugmented, last.Scan.ThresholdPairs, last.Scan.MakerCandidates, last.Scan.DataSignals,
+				last.Scan.BooksReady, last.Scan.BooksTotal, last.Scan.Evaluated, last.Scan.RawPositive, last.Scan.Executable,
+				len(last.NewsItems), len(last.AuditFindings), len(last.CryptoQuotes))
+			for i := 0; i < min(8, len(last.Scan.Opportunities)); i++ {
 				o := last.Scan.Opportunities[i]
-				t.Logf("  TOP #%d [%s] %s | legs=%d cost=$%s gross=%sbps net=%sbps status=%s",
-					i+1, o.Kind, o.EventTitle, len(o.Legs), o.TotalCost.StringFixed(4),
-					o.GrossEdgeBps.StringFixed(1), o.NetEdgeBps.StringFixed(1), o.RejectReason)
+				t.Logf("  TOP #%d [%s] %s | legs=%d Q=%s cost=$%s gross=%sbps net=%sbps exec=%t status=%s",
+					i+1, o.Kind, o.EventTitle, len(o.Legs), o.Shares.StringFixed(0), o.TotalCost.StringFixed(4),
+					o.GrossEdgeBps.StringFixed(1), o.NetEdgeBps.StringFixed(1), o.Executable, o.RejectReason)
 			}
 			if last.Scan.BooksReady == 0 {
 				t.Fatalf("expected live Polymarket books to load; logs=%+v", last.Logs)
