@@ -1,0 +1,19 @@
+# Dependencies & Build Artifacts
+node_modules/
+frontend/dist/
+frontend/.vite/
+backend/bin/
+backend/cex-server
+backend/data/*.db
+backend/data/*.db-wal
+backend/data/*.db-shm
+backend/data/state.json
+backend/data/wal.jsonl
+
+# Runtime & Logs
+.runtime/
+*.log
+.DS_Store
+.env
+.env.local
+coverage.out
