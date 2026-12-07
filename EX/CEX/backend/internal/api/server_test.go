@@ -1,0 +1,134 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func doReq(t *testing.T, h http.Handler, method, path string, body any) map[string]any {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := httptest.NewRequest(method, path, &buf)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("%s %s invalid json (status %d): %s", method, path, rec.Code, rec.Body.String())
+	}
+	if resp["code"] != "0" {
+		t.Fatalf("%s %s failed: %+v", method, path, resp)
+	}
+	return resp
+}
+
+func TestEndToEndExchangeWorkflows(t *testing.T) {
+	srv := NewServer("")
+	h := srv.Handler()
+
+	// 1. Health & Market Data
+	doReq(t, h, "GET", "/api/v5/system/status", nil)
+	doReq(t, h, "GET", "/api/v5/market/tickers", nil)
+	doReq(t, h, "GET", "/api/v5/market/books?instId=BTC-USDT&sz=10", nil)
+	doReq(t, h, "GET", "/api/v5/market/candles?instId=BTC-USDT&bar=15m&limit=50", nil)
+
+	// 2. Spot Market Order -> fills against MM depth and updates ledger
+	doReq(t, h, "POST", "/api/v5/trade/order", map[string]any{
+		"instId":  "BTC-USDT",
+		"side":    "buy",
+		"ordType": "market",
+		"sz":      0.01,
+	})
+
+	// 3. Perpetual Futures 20x Long -> opens position -> set TP/SL -> close position
+	doReq(t, h, "POST", "/api/v5/trade/order", map[string]any{
+		"instId":  "BTC-USDT-SWAP",
+		"side":    "buy",
+		"posSide": "long",
+		"tdMode":  "cross",
+		"ordType": "market",
+		"sz":      0.05,
+		"lever":   20,
+	})
+	posResp := doReq(t, h, "GET", "/api/v5/account/positions", nil)
+	posList, ok := posResp["data"].([]any)
+	if !ok || len(posList) != 1 {
+		t.Fatalf("expected 1 open BTC-USDT-SWAP position, got %+v", posResp["data"])
+	}
+	doReq(t, h, "POST", "/api/v5/account/position-tpsl", map[string]any{
+		"instId": "BTC-USDT-SWAP", "posSide": "long", "tpTriggerPx": 120000, "slTriggerPx": 85000,
+	})
+	doReq(t, h, "POST", "/api/v5/trade/close-position", map[string]any{
+		"instId": "BTC-USDT-SWAP", "posSide": "long", "ratio": 1.0,
+	})
+
+	// 4. Black-Scholes Options Chain & Trade
+	optChain := doReq(t, h, "GET", "/api/v5/options/chain?uly=BTC", nil)
+	if optChain["data"] == nil {
+		t.Fatalf("expected option chain")
+	}
+	doReq(t, h, "POST", "/api/v5/options/order", map[string]any{
+		"instId": "BTC-USD-TEST-98000-C", "uly": "BTC", "expiry": "2026-12-15", "optType": "C",
+		"strike": 98000, "side": "buy", "contracts": 0.5,
+	})
+
+	// 5. Trading Bot Create & Stop
+	botResp := doReq(t, h, "POST", "/api/v5/bots/create", map[string]any{
+		"type": "spot_grid", "name": "Test BTC Grid", "instId": "BTC-USDT",
+		"investment": 500, "lowerPx": 90000, "upperPx": 105000, "gridCount": 20,
+	})
+	botID := botResp["data"].(map[string]any)["botId"].(string)
+	doReq(t, h, "POST", "/api/v5/bots/stop", map[string]any{"botId": botID})
+
+	// 6. Copy Trading Follow & Stop
+	cpyResp := doReq(t, h, "POST", "/api/v5/copytrading/follow", map[string]any{
+		"traderId": "TRADER-01", "mode": "fixed_amount", "amountPerOrd": 100, "maxTotalAmt": 300,
+	})
+	cpyID := cpyResp["data"].(map[string]any)["copyId"].(string)
+	doReq(t, h, "POST", "/api/v5/copytrading/stop", map[string]any{"copyId": cpyID})
+
+	// 7. Earn Subscribe & Redeem + Crypto Loan Borrow & Repay
+	earnResp := doReq(t, h, "POST", "/api/v5/earn/subscribe", map[string]any{
+		"productId": "SE-USDT-FLEX", "amt": 500,
+	})
+	subID := earnResp["data"].(map[string]any)["subId"].(string)
+	doReq(t, h, "POST", "/api/v5/earn/redeem", map[string]any{"subId": subID})
+
+	loanResp := doReq(t, h, "POST", "/api/v5/loan/borrow", map[string]any{
+		"borrowCcy": "USDT", "borrowAmt": 2000, "collateralCcy": "BTC", "collateralAmt": 0.05,
+	})
+	loanID := loanResp["data"].(map[string]any)["loanId"].(string)
+	doReq(t, h, "POST", "/api/v5/loan/repay", map[string]any{"loanId": loanID})
+
+	// 8. P2P Escrow Order Lifecycle + Chat + 0-Fee Convert
+	p2pResp := doReq(t, h, "POST", "/api/v5/p2p/order", map[string]any{
+		"adId": "AD-01", "fiatAmt": 1000, "paymentMethod": "支付宝",
+	})
+	p2pID := p2pResp["data"].(map[string]any)["orderId"].(string)
+	doReq(t, h, "POST", "/api/v5/p2p/order/chat", map[string]any{"orderId": p2pID, "content": "已转账"})
+	doReq(t, h, "POST", "/api/v5/p2p/order/action", map[string]any{"orderId": p2pID, "action": "mark_paid"})
+	doReq(t, h, "POST", "/api/v5/p2p/order/action", map[string]any{"orderId": p2pID, "action": "release"})
+
+	qResp := doReq(t, h, "POST", "/api/v5/convert/quote", map[string]any{
+		"fromCcy": "USDT", "toCcy": "ETH", "fromAmt": 500,
+	})
+	qID := qResp["data"].(map[string]any)["quoteId"].(string)
+	doReq(t, h, "POST", "/api/v5/convert/execute", map[string]any{"quoteId": qID})
+
+	// 9. Proof of Reserves Merkle Verification + API Key Creation
+	porResp := doReq(t, h, "GET", "/api/v5/asset/por", nil)
+	if !porResp["data"].(map[string]any)["verified"].(bool) {
+		t.Fatalf("Proof of Reserves failed verification")
+	}
+	doReq(t, h, "POST", "/api/v5/user/apikeys", map[string]any{
+		"label": "MyQuantBot", "passphrase": "secret123", "permissions": []string{"read", "trade"},
+	})
+}

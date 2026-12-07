@@ -1,0 +1,582 @@
+package derivatives
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/ddy/cex-backend/internal/domain"
+	"github.com/ddy/cex-backend/internal/engine"
+	"github.com/ddy/cex-backend/internal/ledger"
+)
+
+var posSeq atomic.Uint64
+
+type posKey struct {
+	userID string
+	isDemo bool
+	instID string
+	side   domain.PosSide
+}
+
+// Manager handles Perpetual/Futures/Pre-Market positions, Cross/Isolated Margin,
+// Liquidation Engine, Insurance Fund, Funding Settlements, and Black-Scholes Options.
+type Manager struct {
+	mu            sync.RWMutex
+	eng           *engine.Engine
+	led           *ledger.Ledger
+	positions     map[posKey]*domain.Position
+	optPositions  map[string]*domain.OptionPosition
+	insuranceFund float64
+	stopCh        chan struct{}
+}
+
+func NewManager(eng *engine.Engine, led *ledger.Ledger) *Manager {
+	return &Manager{
+		eng:           eng,
+		led:           led,
+		positions:     make(map[posKey]*domain.Position),
+		optPositions:  make(map[string]*domain.OptionPosition),
+		insuranceFund: 184_520_000.0, // $184.52M OKX-grade Insurance Fund
+		stopCh:        make(chan struct{}),
+	}
+}
+
+func (m *Manager) Start() {
+	go func() {
+		tk := time.NewTicker(1200 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-m.stopCh:
+				return
+			case <-tk.C:
+				m.markToMarketAndLiquidate()
+			}
+		}
+	}()
+}
+
+func (m *Manager) Stop() {
+	select {
+	case <-m.stopCh:
+	default:
+		close(m.stopCh)
+	}
+}
+
+func (m *Manager) InsuranceFund() float64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return math.Round(m.insuranceFund*100) / 100
+}
+
+// ApplyFill updates or creates a leveraged derivative position when a SWAP/FUTURES/PREMARKET order fills.
+func (m *Manager) ApplyFill(ord *domain.Order, fillPrice, fillSize, fee float64) (*domain.Position, error) {
+	inst, ok := m.eng.GetInstrument(ord.InstID)
+	if !ok {
+		return nil, fmt.Errorf("unknown instrument: %s", ord.InstID)
+	}
+	if ord.Leverage <= 0 {
+		ord.Leverage = 10
+	}
+	if ord.Leverage > float64(inst.MaxLeverage) {
+		ord.Leverage = float64(inst.MaxLeverage)
+	}
+	posSide := ord.PosSide
+	if posSide == "" || posSide == domain.PosNet {
+		if ord.Side == domain.SideBuy {
+			posSide = domain.PosLong
+		} else {
+			posSide = domain.PosShort
+		}
+	}
+	mgnMode := ord.MarginMode
+	if mgnMode == "" || mgnMode == domain.MarginCash {
+		mgnMode = domain.MarginCross
+	}
+
+	k := posKey{userID: ord.UserID, isDemo: ord.IsDemo, instID: ord.InstID, side: posSide}
+	isOpening := (posSide == domain.PosLong && ord.Side == domain.SideBuy) ||
+		(posSide == domain.PosShort && ord.Side == domain.SideSell)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	pos, exists := m.positions[k]
+
+	if isOpening {
+		notional := fillPrice * fillSize
+		initMargin := notional / ord.Leverage
+		if err := m.led.Debit(ord.UserID, ord.IsDemo, domain.BucketTrading, inst.SettleCcy, initMargin+fee, "margin_open", ord.InstID, ord.OrderID, "Open derivative position"); err != nil {
+			return nil, err
+		}
+		if !exists {
+			pos = &domain.Position{
+				PosID:           fmt.Sprintf("POS%d", posSeq.Add(1)),
+				UserID:          ord.UserID,
+				IsDemo:          ord.IsDemo,
+				InstID:          ord.InstID,
+				InstType:        inst.InstType,
+				PosSide:         posSide,
+				MarginMode:      mgnMode,
+				Size:            fillSize,
+				AvgPrice:        fillPrice,
+				MarkPrice:       fillPrice,
+				Leverage:        ord.Leverage,
+				Margin:          initMargin,
+				MaintMarginRate: inst.MaintMarginRt,
+				ADLScore:        2,
+				TakeProfitPrice: ord.TakeProfitPrice,
+				StopLossPrice:   ord.StopLossPrice,
+				UpdatedAt:       domain.NowMs(),
+			}
+			m.positions[k] = pos
+		} else {
+			newSize := pos.Size + fillSize
+			pos.AvgPrice = (pos.AvgPrice*pos.Size + fillPrice*fillSize) / newSize
+			pos.Size = newSize
+			pos.Margin += initMargin
+			pos.Leverage = ord.Leverage
+			if ord.TakeProfitPrice > 0 {
+				pos.TakeProfitPrice = ord.TakeProfitPrice
+			}
+			if ord.StopLossPrice > 0 {
+				pos.StopLossPrice = ord.StopLossPrice
+			}
+			pos.UpdatedAt = domain.NowMs()
+		}
+		m.recomputePositionLocked(pos, inst)
+		cp := *pos
+		return &cp, nil
+	}
+
+	// Closing existing position
+	if !exists || pos.Size <= 1e-12 {
+		return nil, fmt.Errorf("no open %s position to close on %s", posSide, ord.InstID)
+	}
+	closeQty := math.Min(fillSize, pos.Size)
+	ratio := closeQty / pos.Size
+	releasedMargin := pos.Margin * ratio
+	var pnl float64
+	if pos.PosSide == domain.PosLong {
+		pnl = (fillPrice - pos.AvgPrice) * closeQty
+	} else {
+		pnl = (pos.AvgPrice - fillPrice) * closeQty
+	}
+	netReturn := math.Max(0, releasedMargin+pnl-fee)
+	_ = m.led.Credit(ord.UserID, ord.IsDemo, domain.BucketTrading, inst.SettleCcy, netReturn, "margin_close", ord.InstID, ord.OrderID, fmt.Sprintf("Close %s PnL %.2f", pos.PosSide, pnl))
+
+	pos.Size -= closeQty
+	pos.Margin -= releasedMargin
+	pos.RealizedPnL += pnl
+	pos.UpdatedAt = domain.NowMs()
+
+	if pos.Size <= 1e-10 {
+		delete(m.positions, k)
+		cp := *pos
+		cp.Size = 0
+		return &cp, nil
+	}
+	m.recomputePositionLocked(pos, inst)
+	cp := *pos
+	return &cp, nil
+}
+
+func (m *Manager) recomputePositionLocked(pos *domain.Position, inst domain.Instrument) {
+	mark := m.eng.GetMarkPrice(pos.InstID)
+	if mark <= 0 {
+		mark = pos.AvgPrice
+	}
+	pos.MarkPrice = mark
+	if pos.PosSide == domain.PosLong {
+		pos.UnrealizedPnL = (mark - pos.AvgPrice) * pos.Size
+	} else {
+		pos.UnrealizedPnL = (pos.AvgPrice - mark) * pos.Size
+	}
+	if pos.Margin > 0 {
+		pos.UnrealizedRatio = (pos.UnrealizedPnL / pos.Margin) * 100
+	}
+	mmr := inst.MaintMarginRt
+	if mmr <= 0 {
+		mmr = 0.005
+	}
+	pos.MaintMarginRate = mmr
+	notional := mark * pos.Size
+	maintReq := notional * mmr
+	equity := pos.Margin + pos.UnrealizedPnL
+	if maintReq > 0 {
+		pos.MarginRatio = equity / maintReq
+	} else {
+		pos.MarginRatio = 999
+	}
+
+	// Calculate Liquidation Price
+	if pos.Size > 0 {
+		if pos.PosSide == domain.PosLong {
+			liq := pos.AvgPrice - (pos.Margin-maintReq)/pos.Size
+			pos.LiqPrice = math.Max(0, liq)
+		} else {
+			liq := pos.AvgPrice + (pos.Margin-maintReq)/pos.Size
+			pos.LiqPrice = math.Max(0, liq)
+		}
+	}
+
+	// ADL score (1-5 lights)
+	switch {
+	case pos.UnrealizedRatio > 150:
+		pos.ADLScore = 5
+	case pos.UnrealizedRatio > 80:
+		pos.ADLScore = 4
+	case pos.UnrealizedRatio > 25:
+		pos.ADLScore = 3
+	case pos.UnrealizedRatio > 0:
+		pos.ADLScore = 2
+	default:
+		pos.ADLScore = 1
+	}
+}
+
+func (m *Manager) markToMarketAndLiquidate() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for k, pos := range m.positions {
+		inst, ok := m.eng.GetInstrument(pos.InstID)
+		if !ok {
+			continue
+		}
+		m.recomputePositionLocked(pos, inst)
+
+		// Check TP / SL auto triggers
+		hitTP := pos.TakeProfitPrice > 0 && ((pos.PosSide == domain.PosLong && pos.MarkPrice >= pos.TakeProfitPrice) || (pos.PosSide == domain.PosShort && pos.MarkPrice <= pos.TakeProfitPrice))
+		hitSL := pos.StopLossPrice > 0 && ((pos.PosSide == domain.PosLong && pos.MarkPrice <= pos.StopLossPrice) || (pos.PosSide == domain.PosShort && pos.MarkPrice >= pos.StopLossPrice))
+
+		if hitTP || hitSL {
+			net := math.Max(0, pos.Margin+pos.UnrealizedPnL)
+			reason := "Take Profit triggered"
+			if hitSL {
+				reason = "Stop Loss triggered"
+			}
+			_ = m.led.Credit(pos.UserID, pos.IsDemo, domain.BucketTrading, inst.SettleCcy, net, "tpsl_close", pos.InstID, pos.PosID, reason)
+			delete(m.positions, k)
+			continue
+		}
+
+		// Liquidation trigger when MarginRatio <= 1.0 (equity <= maintenance margin)
+		if pos.MarginRatio <= 1.0 && pos.Size > 0 {
+			m.insuranceFund += math.Max(0, pos.Margin+pos.UnrealizedPnL)
+			_ = m.led.Credit(pos.UserID, pos.IsDemo, domain.BucketTrading, inst.SettleCcy, 0, "liquidation", pos.InstID, pos.PosID, fmt.Sprintf("Liquidated %s at %.2f", pos.PosSide, pos.MarkPrice))
+			delete(m.positions, k)
+		}
+	}
+
+	// Update Option positions mark price
+	for _, op := range m.optPositions {
+		spot := m.eng.GetUSDPrice(op.Underlying)
+		if spot <= 0 {
+			continue
+		}
+		T := 14.0 / 365.0
+		px, delta, _, _, _ := BlackScholes(op.OptionType == "C", spot, op.Strike, T, 0.04, 0.58)
+		op.MarkPrice = math.Round(px*100) / 100
+		op.Delta = math.Round(delta*1000) / 1000
+		mult := 1.0
+		if op.Side == domain.SideSell {
+			mult = -1.0
+		}
+		op.UnrealizedPnL = math.Round((op.MarkPrice-op.EntryPrice)*op.Contracts*mult*100) / 100
+	}
+}
+
+func (m *Manager) Positions(userID string, isDemo bool) []domain.Position {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]domain.Position, 0)
+	for _, pos := range m.positions {
+		if pos.UserID != userID || pos.IsDemo != isDemo || pos.Size <= 1e-10 {
+			continue
+		}
+		if inst, ok := m.eng.GetInstrument(pos.InstID); ok {
+			m.recomputePositionLocked(pos, inst)
+		}
+		out = append(out, *pos)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt > out[j].UpdatedAt })
+	return out
+}
+
+func (m *Manager) SetPositionTPSL(userID string, isDemo bool, instID string, side domain.PosSide, tp, sl float64) (*domain.Position, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := posKey{userID: userID, isDemo: isDemo, instID: instID, side: side}
+	pos, ok := m.positions[k]
+	if !ok {
+		return nil, fmt.Errorf("position not found")
+	}
+	pos.TakeProfitPrice = tp
+	pos.StopLossPrice = sl
+	pos.UpdatedAt = domain.NowMs()
+	cp := *pos
+	return &cp, nil
+}
+
+func (m *Manager) AdjustMargin(userID string, isDemo bool, instID string, side domain.PosSide, delta float64) (*domain.Position, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := posKey{userID: userID, isDemo: isDemo, instID: instID, side: side}
+	pos, ok := m.positions[k]
+	if !ok {
+		return nil, fmt.Errorf("position not found")
+	}
+	inst, _ := m.eng.GetInstrument(instID)
+	if delta > 0 {
+		if err := m.led.Debit(userID, isDemo, domain.BucketTrading, inst.SettleCcy, delta, "margin_add", instID, pos.PosID, "Add position margin"); err != nil {
+			return nil, err
+		}
+		pos.Margin += delta
+	} else if delta < 0 {
+		remove := -delta
+		if pos.Margin-remove < pos.MarkPrice*pos.Size*inst.MaintMarginRt*1.5 {
+			return nil, fmt.Errorf("cannot reduce margin below safety threshold")
+		}
+		pos.Margin -= remove
+		_ = m.led.Credit(userID, isDemo, domain.BucketTrading, inst.SettleCcy, remove, "margin_reduce", instID, pos.PosID, "Reduce position margin")
+	}
+	m.recomputePositionLocked(pos, inst)
+	cp := *pos
+	return &cp, nil
+}
+
+func (m *Manager) ClosePositionMarket(userID string, isDemo bool, instID string, side domain.PosSide, closeRatio float64) (*domain.Position, error) {
+	if closeRatio <= 0 || closeRatio > 1 {
+		closeRatio = 1
+	}
+	m.mu.RLock()
+	k := posKey{userID: userID, isDemo: isDemo, instID: instID, side: side}
+	pos, ok := m.positions[k]
+	if !ok {
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("position not found")
+	}
+	qty := pos.Size * closeRatio
+	mark := m.eng.GetMarkPrice(instID)
+	mgnMode := pos.MarginMode
+	lever := pos.Leverage
+	m.mu.RUnlock()
+
+	closeSide := domain.SideSell
+	if side == domain.PosShort {
+		closeSide = domain.SideBuy
+	}
+	ord := &domain.Order{
+		OrderID:    fmt.Sprintf("CL%d", posSeq.Add(1)),
+		UserID:     userID,
+		IsDemo:     isDemo,
+		InstID:     instID,
+		Side:       closeSide,
+		PosSide:    side,
+		MarginMode: mgnMode,
+		OrderType:  domain.OrderMarket,
+		Size:       qty,
+		Leverage:   lever,
+		ReduceOnly: true,
+	}
+	inst, _ := m.eng.GetInstrument(instID)
+	fee := mark * qty * inst.TakerFee
+	return m.ApplyFill(ord, mark, qty, fee)
+}
+
+// ===== BLACK-SCHOLES EUROPEAN OPTIONS ENGINE =====
+
+func normCDF(x float64) float64 {
+	return 0.5 * (1.0 + math.Erf(x/math.Sqrt2))
+}
+
+func normPDF(x float64) float64 {
+	return math.Exp(-0.5*x*x) / math.Sqrt(2*math.Pi)
+}
+
+// BlackScholes returns (price, delta, gamma, thetaPerDay, vegaPer1PctIV).
+func BlackScholes(isCall bool, S, K, T, r, sigma float64) (float64, float64, float64, float64, float64) {
+	if T <= 1e-6 || sigma <= 1e-6 || S <= 0 || K <= 0 {
+		intr := math.Max(0, S-K)
+		if !isCall {
+			intr = math.Max(0, K-S)
+		}
+		return intr, 0, 0, 0, 0
+	}
+	sqrtT := math.Sqrt(T)
+	d1 := (math.Log(S/K) + (r+0.5*sigma*sigma)*T) / (sigma * sqrtT)
+	d2 := d1 - sigma*sqrtT
+	nd1 := normPDF(d1)
+	disc := math.Exp(-r * T)
+
+	var price, delta, theta float64
+	if isCall {
+		price = S*normCDF(d1) - K*disc*normCDF(d2)
+		delta = normCDF(d1)
+		theta = (-(S*nd1*sigma)/(2*sqrtT) - r*K*disc*normCDF(d2)) / 365.0
+	} else {
+		price = K*disc*normCDF(-d2) - S*normCDF(-d1)
+		delta = normCDF(d1) - 1.0
+		theta = (-(S*nd1*sigma)/(2*sqrtT) + r*K*disc*normCDF(-d2)) / 365.0
+	}
+	gamma := nd1 / (S * sigma * sqrtT)
+	vega := (S * nd1 * sqrtT) / 100.0
+	return math.Max(0.01, price), delta, gamma, theta, vega
+}
+
+// OptionChain builds a full OKX T-quote chain (Calls & Puts) with realistic volatility smile.
+func (m *Manager) OptionChain(underlying string) ([]domain.OptionContract, []string) {
+	if underlying == "" {
+		underlying = "BTC"
+	}
+	spot := m.eng.GetUSDPrice(underlying)
+	if spot <= 0 {
+		spot = 97000
+	}
+	now := time.Now().UTC()
+	expiries := []struct {
+		label string
+		days  int
+	}{
+		{now.AddDate(0, 0, 7).Format("2006-01-02"), 7},
+		{now.AddDate(0, 0, 21).Format("2006-01-02"), 21},
+		{now.AddDate(0, 0, 60).Format("2006-01-02"), 60},
+	}
+
+	step := 2000.0
+	baseIV := 0.56
+	if underlying == "ETH" {
+		step = 100.0
+		baseIV = 0.64
+	} else if underlying == "SOL" {
+		step = 10.0
+		baseIV = 0.82
+	}
+	atm := math.Round(spot/step) * step
+
+	expLabels := make([]string, 0, len(expiries))
+	contracts := make([]domain.OptionContract, 0, len(expiries)*18)
+
+	for _, exp := range expiries {
+		expLabels = append(expLabels, exp.label)
+		T := float64(exp.days) / 365.0
+		expTS := now.AddDate(0, 0, exp.days).UnixMilli()
+
+		for kIdx := -4; kIdx <= 4; kIdx++ {
+			strike := atm + float64(kIdx)*step
+			if strike <= 0 {
+				continue
+			}
+			// Volatility smile: OTM wings carry higher IV
+			moneyness := math.Abs(math.Log(strike / spot))
+			iv := baseIV + moneyness*0.42 + float64(exp.days)*0.0005
+
+			for _, optType := range []string{"C", "P"} {
+				isCall := optType == "C"
+				px, delta, gamma, theta, vega := BlackScholes(isCall, spot, strike, T, 0.04, iv)
+				spread := math.Max(0.5, px*0.015)
+				intr := math.Max(0, spot-strike)
+				if !isCall {
+					intr = math.Max(0, strike-spot)
+				}
+				contracts = append(contracts, domain.OptionContract{
+					InstID:     fmt.Sprintf("%s-USD-%s-%.0f-%s", underlying, exp.label, strike, optType),
+					Underlying: underlying,
+					Expiry:     exp.label,
+					ExpiryTS:   expTS,
+					Strike:     strike,
+					OptionType: optType,
+					MarkPrice:  math.Round(px*100) / 100,
+					BidPrice:   math.Round(math.Max(0.01, px-spread/2)*100) / 100,
+					AskPrice:   math.Round((px+spread/2)*100) / 100,
+					IV:         math.Round(iv*10000) / 100, // percent e.g. 58.42%
+					Delta:      math.Round(delta*1000) / 1000,
+					Gamma:      math.Round(gamma*1000000) / 1000000,
+					Theta:      math.Round(theta*100) / 100,
+					Vega:       math.Round(vega*100) / 100,
+					OpenInt:    math.Round((120 + float64(5-absInt(kIdx))*85) * 10) / 10,
+					Vol24h:     math.Round((40 + float64(5-absInt(kIdx))*32) * 10) / 10,
+					SpotPrice:  spot,
+					Intrinsic:  math.Round(intr*100) / 100,
+					TimeValue:  math.Round(math.Max(0, px-intr)*100) / 100,
+				})
+			}
+		}
+	}
+	return contracts, expLabels
+}
+
+func (m *Manager) TradeOption(userID string, isDemo bool, instID, underlying, expiry, optType string, strike float64, side domain.Side, contracts float64) (*domain.OptionPosition, error) {
+	if contracts <= 0 {
+		return nil, fmt.Errorf("contracts must be positive")
+	}
+	spot := m.eng.GetUSDPrice(underlying)
+	px, delta, _, _, _ := BlackScholes(optType == "C", spot, strike, 14.0/365.0, 0.04, 0.58)
+	cost := px * contracts
+	fee := cost * 0.0003
+
+	if err := m.led.Debit(userID, isDemo, domain.BucketTrading, "USDT", cost+fee, "option_trade", instID, "", fmt.Sprintf("%s %.2f %s", side, contracts, instID)); err != nil {
+		return nil, err
+	}
+
+	op := &domain.OptionPosition{
+		ID:            fmt.Sprintf("OPT%d", posSeq.Add(1)),
+		UserID:        userID,
+		IsDemo:        isDemo,
+		InstID:        instID,
+		Underlying:    underlying,
+		Strike:        strike,
+		Expiry:        expiry,
+		OptionType:    optType,
+		Side:          side,
+		Contracts:     contracts,
+		EntryPrice:    math.Round(px*100) / 100,
+		MarkPrice:     math.Round(px*100) / 100,
+		UnrealizedPnL: 0,
+		Delta:         math.Round(delta*1000) / 1000,
+		CreatedAt:     domain.NowMs(),
+	}
+	m.mu.Lock()
+	m.optPositions[op.ID] = op
+	m.mu.Unlock()
+	cp := *op
+	return &cp, nil
+}
+
+func (m *Manager) OptionPositions(userID string, isDemo bool) []domain.OptionPosition {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]domain.OptionPosition, 0)
+	for _, op := range m.optPositions {
+		if op.UserID == userID && op.IsDemo == isDemo {
+			out = append(out, *op)
+		}
+	}
+	return out
+}
+
+func (m *Manager) CloseOptionPosition(userID string, isDemo bool, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	op, ok := m.optPositions[id]
+	if !ok || op.UserID != userID || op.IsDemo != isDemo {
+		return fmt.Errorf("option position not found")
+	}
+	payout := math.Max(0, op.MarkPrice*op.Contracts)
+	_ = m.led.Credit(userID, isDemo, domain.BucketTrading, "USDT", payout, "option_close", op.InstID, op.ID, "Close option position")
+	delete(m.optPositions, id)
+	return nil
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
