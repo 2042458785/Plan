@@ -2,6 +2,7 @@
 node_modules/
 frontend/dist/
 frontend/.vite/
+*.tsbuildinfo
 backend/bin/
 backend/cex-server
 backend/data/*.db
