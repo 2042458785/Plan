@@ -31,6 +31,7 @@ func doReq(t *testing.T, h http.Handler, method, path string, body any) map[stri
 }
 
 func TestEndToEndExchangeWorkflows(t *testing.T) {
+	t.Setenv("CEX_OFFLINE", "1")
 	srv := NewServer("")
 	h := srv.Handler()
 
@@ -66,8 +67,24 @@ func TestEndToEndExchangeWorkflows(t *testing.T) {
 	doReq(t, h, "POST", "/api/v5/account/position-tpsl", map[string]any{
 		"instId": "BTC-USDT-SWAP", "posSide": "long", "tpTriggerPx": 120000, "slTriggerPx": 85000,
 	})
+	// Reverse Position (Long -> Short)
+	doReq(t, h, "POST", "/api/v5/trade/reverse-position", map[string]any{
+		"instId": "BTC-USDT-SWAP", "posSide": "long",
+	})
 	doReq(t, h, "POST", "/api/v5/trade/close-position", map[string]any{
-		"instId": "BTC-USDT-SWAP", "posSide": "long", "ratio": 1.0,
+		"instId": "BTC-USDT-SWAP", "posSide": "short", "ratio": 1.0,
+	})
+	// Real User Trade Fills & Real TWAP Scheduler
+	doReq(t, h, "GET", "/api/v5/trade/fills", nil)
+	twapResp := doReq(t, h, "POST", "/api/v5/trade/order", map[string]any{
+		"instId": "BTC-USDT", "side": "buy", "ordType": "twap", "sz": 0.02, "twapSlices": 4, "twapIntervalSec": 10,
+	})
+	twapID := twapResp["data"].(map[string]any)["twap"].(map[string]any)["twapId"].(string)
+	doReq(t, h, "GET", "/api/v5/trade/twap-orders", nil)
+	doReq(t, h, "POST", "/api/v5/trade/twap-cancel", map[string]any{"twapId": twapID})
+	// Publish P2P Merchant Ad
+	doReq(t, h, "POST", "/api/v5/p2p/ad", map[string]any{
+		"side": "sell", "cryptoCcy": "USDT", "fiatCcy": "CNY", "price": 7.23, "available": 5000, "minLimit": 100, "maxLimit": 30000,
 	})
 
 	// 4. Black-Scholes Options Chain & Trade

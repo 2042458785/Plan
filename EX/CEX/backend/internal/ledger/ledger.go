@@ -30,9 +30,21 @@ type bucketKey struct {
 }
 
 type userWallet struct {
-	balances map[bucketKey]*domain.Balance
-	bills    []domain.LedgerEntry
-	dw       []domain.DepositWithdrawRecord
+	balances        map[bucketKey]*domain.Balance
+	bills           []domain.LedgerEntry
+	dw              []domain.DepositWithdrawRecord
+	baselineEqUSD   float64
+	equityCurve     []float64
+}
+
+type PersistedWallet struct {
+	UserID        string                         `json:"userId"`
+	IsDemo        bool                           `json:"isDemo"`
+	Balances      []domain.Balance               `json:"balances"`
+	Bills         []domain.LedgerEntry           `json:"bills"`
+	DW            []domain.DepositWithdrawRecord `json:"dw"`
+	BaselineEqUSD float64                        `json:"baselineEqUsd"`
+	EquityCurve   []float64                      `json:"equityCurve"`
 }
 
 // Ledger implements strict double-entry account balances across Funding, Trading,
@@ -411,12 +423,13 @@ type AccountSummary struct {
 	AdjustedEquityUSD float64          `json:"adjEqUsd"` // Collateral-haircut adjusted equity for Multi-Ccy Margin
 	TodayPnLUSD       float64          `json:"todayPnlUsd"`
 	TodayPnLPct       float64          `json:"todayPnlPct"`
+	EquityCurve       []float64        `json:"equityCurve"`
 	Balances          []domain.Balance `json:"balances"`
 }
 
 func (l *Ledger) AccountOverview(userID string, isDemo bool, bucketFilter domain.AccountBucket) AccountSummary {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
 
 	w, ok := l.wallets[walletKey{userID: userID, isDemo: isDemo}]
 	if !ok {
@@ -425,7 +438,7 @@ func (l *Ledger) AccountOverview(userID string, isDemo bool, bucketFilter domain
 
 	btcPx := l.oracle.GetUSDPrice("BTC")
 	if btcPx <= 0 {
-		btcPx = 97000
+		btcPx = 48000
 	}
 
 	var sum AccountSummary
@@ -462,10 +475,68 @@ func (l *Ledger) AccountOverview(userID string, isDemo bool, bucketFilter domain
 	sum.EarnEquityUSD = math.Round(sum.EarnEquityUSD*100) / 100
 	sum.AdjustedEquityUSD = math.Round(sum.AdjustedEquityUSD*100) / 100
 	sum.TotalEquityBTC = math.Round((sum.TotalEquityUSD/btcPx)*1e6) / 1e6
-	sum.TodayPnLUSD = math.Round(sum.TotalEquityUSD*0.0238*100) / 100
-	sum.TodayPnLPct = 2.38
+
+	// Compute REAL PnL relative to initial live-priced baseline (never hardcoded!)
+	if w.baselineEqUSD <= 0 && sum.TotalEquityUSD > 0 {
+		w.baselineEqUSD = sum.TotalEquityUSD
+	}
+	if w.baselineEqUSD > 0 {
+		sum.TodayPnLUSD = math.Round((sum.TotalEquityUSD-w.baselineEqUSD)*100) / 100
+		sum.TodayPnLPct = math.Round(((sum.TotalEquityUSD-w.baselineEqUSD)/w.baselineEqUSD)*10000) / 100
+	}
+	if len(w.equityCurve) == 0 || math.Abs(w.equityCurve[len(w.equityCurve)-1]-sum.TotalEquityUSD) > 0.01 {
+		w.equityCurve = append(w.equityCurve, sum.TotalEquityUSD)
+		if len(w.equityCurve) > 48 {
+			w.equityCurve = w.equityCurve[len(w.equityCurve)-48:]
+		}
+	}
+	sum.EquityCurve = append([]float64(nil), w.equityCurve...)
 	sum.Balances = bals
 	return sum
+}
+
+func (l *Ledger) ExportState() []PersistedWallet {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	out := make([]PersistedWallet, 0, len(l.wallets))
+	for k, w := range l.wallets {
+		bals := make([]domain.Balance, 0, len(w.balances))
+		for _, b := range w.balances {
+			bals = append(bals, *b)
+		}
+		out = append(out, PersistedWallet{
+			UserID:        k.userID,
+			IsDemo:        k.isDemo,
+			Balances:      bals,
+			Bills:         append([]domain.LedgerEntry(nil), w.bills...),
+			DW:            append([]domain.DepositWithdrawRecord(nil), w.dw...),
+			BaselineEqUSD: w.baselineEqUSD,
+			EquityCurve:   append([]float64(nil), w.equityCurve...),
+		})
+	}
+	return out
+}
+
+func (l *Ledger) ImportState(data []PersistedWallet) {
+	if len(data) == 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, pw := range data {
+		w := &userWallet{
+			balances:      make(map[bucketKey]*domain.Balance),
+			bills:         pw.Bills,
+			dw:            pw.DW,
+			baselineEqUSD: pw.BaselineEqUSD,
+			equityCurve:   pw.EquityCurve,
+		}
+		for _, b := range pw.Balances {
+			cp := b
+			w.balances[bucketKey{bucket: b.Bucket, ccy: b.Currency}] = &cp
+		}
+		l.wallets[walletKey{userID: pw.UserID, isDemo: pw.IsDemo}] = w
+	}
 }
 
 func (l *Ledger) Bills(userID string, isDemo bool, limit int) []domain.LedgerEntry {

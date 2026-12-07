@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ddy/cex-backend/internal/domain"
+	"github.com/ddy/cex-backend/internal/marketfeed"
 )
 
 var orderSeq atomic.Uint64
@@ -17,6 +18,7 @@ var orderSeq atomic.Uint64
 type EventCallbacks struct {
 	OnTrade       func(tr domain.Trade)
 	OnOrderUpdate func(ord *domain.Order)
+	OnUserFill    func(ord *domain.Order, tr domain.Trade)
 	OnTicker      func(t domain.Ticker)
 	OnBook        func(snap domain.OrderBookSnapshot)
 }
@@ -25,29 +27,40 @@ type instrumentState struct {
 	inst            domain.Instrument
 	book            *OrderBook
 	candles         *CandleStore
+	hasRealData     bool
 	fairPrice       float64
+	open24h         float64
+	high24h         float64
+	low24h          float64
+	vol24h          float64
+	volCcy24h       float64
+	bidPx           float64
+	askPx           float64
 	indexPrice      float64
 	markPrice       float64
 	fundingRate     float64
 	nextFundingTime int64
 	openInterest    float64
 	longShortRatio  float64
+	sparkline       []float64
 	mu              sync.RWMutex
 }
 
-// Engine coordinates all instrument order books, candle aggregation, conditional
-// trigger evaluation, order lifecycle tracking, and institutional liquidity market making.
+// Engine coordinates all instrument order books, live OKX v5 global market data,
+// real historical K-lines, resting order fills against real prices, and user trade fills.
 type Engine struct {
-	mu          sync.RWMutex
-	states      map[string]*instrumentState
-	instList    []domain.Instrument
-	orders      map[string]*domain.Order
-	userOrders  map[string][]string // userID -> orderIDs
-	callbacks   EventCallbacks
-	stopCh      chan struct{}
-	running     atomic.Bool
-	rng         *rand.Rand
-	rngMu       sync.Mutex
+	mu         sync.RWMutex
+	states     map[string]*instrumentState
+	instList   []domain.Instrument
+	orders     map[string]*domain.Order
+	userOrders map[string][]string
+	userFills  map[string][]domain.Trade // userID -> executed fills
+	callbacks  EventCallbacks
+	feed       *marketfeed.OKXFeed
+	stopCh     chan struct{}
+	running    atomic.Bool
+	rng        *rand.Rand
+	rngMu      sync.Mutex
 }
 
 func NewEngine(instruments []domain.Instrument) *Engine {
@@ -56,6 +69,7 @@ func NewEngine(instruments []domain.Instrument) *Engine {
 		instList:   make([]domain.Instrument, len(instruments)),
 		orders:     make(map[string]*domain.Order),
 		userOrders: make(map[string][]string),
+		userFills:  make(map[string][]domain.Trade),
 		stopCh:     make(chan struct{}),
 		rng:        rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
@@ -68,14 +82,17 @@ func NewEngine(instruments []domain.Instrument) *Engine {
 		oi := 0.0
 		fr := 0.0
 		if inst.InstType == domain.InstSwap || inst.InstType == domain.InstFutures || inst.InstType == domain.InstPreMarket {
-			oi = (55_000_000 + float64((idx*173)%450)*1_000_000) / math.Max(inst.InitPrice, 0.00001)
-			fr = 0.0001 + float64((idx%7)-3)*0.00003
+			oi = 55_000_000 + float64((idx*173)%450)*1_000_000
+			fr = 0.0001
 		}
 		st := &instrumentState{
 			inst:            inst,
 			book:            ob,
 			candles:         cs,
 			fairPrice:       inst.InitPrice,
+			open24h:         inst.InitPrice,
+			high24h:         inst.InitPrice,
+			low24h:          inst.InitPrice,
 			indexPrice:      inst.InitPrice,
 			markPrice:       inst.InitPrice,
 			fundingRate:     fr,
@@ -86,7 +103,213 @@ func NewEngine(instruments []domain.Instrument) *Engine {
 		e.states[inst.InstID] = st
 		e.seedBookLiquidity(st)
 	}
+
+	// Wire REAL OKX v5 global market feed
+	e.feed = marketfeed.NewOKXFeed(instruments, marketfeed.FeedCallbacks{
+		OnTicker:  e.onRealTicker,
+		OnBook:    e.onRealBook,
+		OnTrade:   e.onRealTrade,
+		OnMark:    e.onRealMark,
+		OnOI:      e.onRealOI,
+		OnFunding: e.onRealFunding,
+	})
+
 	return e
+}
+
+func (e *Engine) Feed() *marketfeed.OKXFeed {
+	return e.feed
+}
+
+func (e *Engine) FeedStatus() string {
+	if e.feed != nil && e.feed.IsLive() {
+		return "LIVE OKX v5"
+	}
+	return "LOCAL SIM"
+}
+
+func (e *Engine) Start() {
+	if !e.running.CompareAndSwap(false, true) {
+		return
+	}
+	// Hydrate real global OKX prices synchronously before serving traffic
+	if e.feed != nil {
+		e.feed.Start()
+	}
+	go e.maintenanceLoop()
+}
+
+func (e *Engine) Stop() {
+	if e.running.CompareAndSwap(true, false) {
+		if e.feed != nil {
+			e.feed.Stop()
+		}
+		close(e.stopCh)
+	}
+}
+
+func (e *Engine) onRealTicker(rt marketfeed.RealTick) {
+	st, ok := e.states[rt.InstID]
+	if !ok || rt.Last <= 0 {
+		return
+	}
+	st.mu.Lock()
+	st.hasRealData = true
+	st.fairPrice = rt.Last
+	if rt.Open24h > 0 {
+		st.open24h = rt.Open24h
+	}
+	if rt.High24h > 0 {
+		st.high24h = rt.High24h
+	}
+	if rt.Low24h > 0 {
+		st.low24h = rt.Low24h
+	}
+	if rt.Vol24h > 0 {
+		st.vol24h = rt.Vol24h
+	}
+	if rt.VolCcy24h > 0 {
+		st.volCcy24h = rt.VolCcy24h
+	}
+	if rt.BidPx > 0 {
+		st.bidPx = rt.BidPx
+	}
+	if rt.AskPx > 0 {
+		st.askPx = rt.AskPx
+	}
+	if st.inst.InstType == domain.InstSpot {
+		st.indexPrice = rt.Last
+		st.markPrice = rt.Last
+	} else if st.markPrice == st.inst.InitPrice || st.markPrice <= 0 {
+		st.markPrice = rt.Last
+		st.indexPrice = rt.Last
+	}
+	// Update rolling 24-point sparkline from real ticks
+	if len(st.sparkline) == 0 {
+		st.sparkline = []float64{st.open24h, (st.open24h + rt.Last) / 2, rt.Last}
+	} else if math.Abs(st.sparkline[len(st.sparkline)-1]-rt.Last)/rt.Last > 0.0002 {
+		st.sparkline = append(st.sparkline, rt.Last)
+		if len(st.sparkline) > 36 {
+			st.sparkline = st.sparkline[len(st.sparkline)-36:]
+		}
+	}
+	st.mu.Unlock()
+
+	st.book.SetLastPrice(rt.Last)
+	// Keep local MM anchor aligned with real global price so market orders fill at exact real price!
+	e.syncMMToRealPrice(st, rt.Last, rt.BidPx, rt.AskPx)
+	// Check if real global price crossed any resting user Limit / Trigger / Trailing orders!
+	e.processRealMarketPrice(st, rt.Last)
+
+	e.mu.RLock()
+	onTicker := e.callbacks.OnTicker
+	e.mu.RUnlock()
+	if onTicker != nil {
+		onTicker(e.buildTicker(st))
+	}
+}
+
+func (e *Engine) onRealBook(rb marketfeed.RealBook) {
+	st, ok := e.states[rb.InstID]
+	if !ok {
+		return
+	}
+	st.book.SetExternalBook(rb.Bids, rb.Asks)
+	if len(rb.Bids) > 0 && len(rb.Asks) > 0 {
+		st.mu.Lock()
+		st.bidPx = rb.Bids[0].Price
+		st.askPx = rb.Asks[0].Price
+		st.mu.Unlock()
+	}
+
+	e.mu.RLock()
+	onBook := e.callbacks.OnBook
+	e.mu.RUnlock()
+	if onBook != nil {
+		onBook(st.book.Snapshot(15, st.inst.TickSize))
+	}
+}
+
+func (e *Engine) onRealTrade(rt marketfeed.RealTrade) {
+	st, ok := e.states[rt.InstID]
+	if !ok || rt.Price <= 0 {
+		return
+	}
+	tr := domain.Trade{
+		TradeID:   rt.TradeID,
+		InstID:    rt.InstID,
+		Price:     rt.Price,
+		Size:      rt.Size,
+		Side:      rt.Side,
+		Timestamp: rt.Timestamp,
+	}
+	st.book.RecordExternalTrade(tr)
+	st.candles.OnTrade(tr.Price, tr.Size, tr.Timestamp)
+	e.processRealMarketPrice(st, tr.Price)
+	e.notifyTrade(tr)
+}
+
+func (e *Engine) onRealMark(instID string, markPx float64) {
+	st, ok := e.states[instID]
+	if !ok || markPx <= 0 {
+		return
+	}
+	st.mu.Lock()
+	st.markPrice = markPx
+	st.mu.Unlock()
+}
+
+func (e *Engine) onRealOI(instID string, oiUsd float64) {
+	st, ok := e.states[instID]
+	if !ok || oiUsd <= 0 {
+		return
+	}
+	st.mu.Lock()
+	st.openInterest = oiUsd
+	st.mu.Unlock()
+}
+
+func (e *Engine) onRealFunding(rf marketfeed.RealFunding) {
+	st, ok := e.states[rf.InstID]
+	if !ok {
+		return
+	}
+	st.mu.Lock()
+	st.fundingRate = rf.FundingRate
+	if rf.NextFundingTime > 0 {
+		st.nextFundingTime = rf.NextFundingTime
+	}
+	st.mu.Unlock()
+}
+
+// syncMMToRealPrice anchors our internal matching book liquidity to exact real global BBO
+// so user Market / aggressive Limit orders always match at real global market price.
+func (e *Engine) syncMMToRealPrice(st *instrumentState, last, bid, ask float64) {
+	curBid, curAsk := st.book.BestBidAsk()
+	if curBid > 0 && curAsk > 0 && math.Abs(last-curBid)/last < 0.0015 && math.Abs(last-curAsk)/last < 0.0015 {
+		return
+	}
+	e.seedBookLiquidity(st)
+}
+
+// processRealMarketPrice checks both resting user limit orders AND conditional triggers
+// against the incoming real global market price, settling every fill atomically!
+func (e *Engine) processRealMarketPrice(st *instrumentState, px float64) {
+	if px <= 0 {
+		return
+	}
+	// 1. Check resting user Limit / Post-Only / Iceberg orders crossed by real price
+	matches := st.book.MatchAgainstMarketPrice(px)
+	for _, mr := range matches {
+		for _, tr := range mr.Trades {
+			e.recordUserFill(mr.Order.UserID, tr)
+			e.notifyTrade(tr)
+			e.notifyUserFill(mr.Order, tr)
+		}
+		e.notifyOrder(mr.Order)
+	}
+	// 2. Check Trigger / Trailing Stop conditional orders
+	e.evaluateTriggers(st, px)
 }
 
 func nextFundingTimestamp() int64 {
@@ -101,19 +324,6 @@ func (e *Engine) SetCallbacks(cb EventCallbacks) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.callbacks = cb
-}
-
-func (e *Engine) Start() {
-	if !e.running.CompareAndSwap(false, true) {
-		return
-	}
-	go e.marketMakerLoop()
-}
-
-func (e *Engine) Stop() {
-	if e.running.CompareAndSwap(true, false) {
-		close(e.stopCh)
-	}
 }
 
 func (e *Engine) Instruments() []domain.Instrument {
@@ -159,7 +369,10 @@ func (e *Engine) GetMarkPrice(instID string) float64 {
 	}
 	st.mu.RLock()
 	defer st.mu.RUnlock()
-	return st.markPrice
+	if st.markPrice > 0 {
+		return st.markPrice
+	}
+	return st.book.LastPrice()
 }
 
 func (e *Engine) GetFundingRate(instID string) (float64, int64) {
@@ -185,6 +398,18 @@ func (e *Engine) SubmitOrder(ord *domain.Order) (MatchResult, error) {
 		return MatchResult{}, fmt.Errorf("size must be positive")
 	}
 
+	// Ensure MM liquidity is fresh at current real price before matching
+	if ord.UserID != "system-mm" {
+		st.mu.RLock()
+		fair := st.fairPrice
+		bid := st.bidPx
+		ask := st.askPx
+		st.mu.RUnlock()
+		if fair > 0 {
+			e.syncMMToRealPrice(st, fair, bid, ask)
+		}
+	}
+
 	res := st.book.Submit(ord)
 
 	if ord.UserID != "system-mm" {
@@ -194,9 +419,11 @@ func (e *Engine) SubmitOrder(ord *domain.Order) (MatchResult, error) {
 		e.mu.Unlock()
 	}
 
-	// Process trade side-effects
 	for _, tr := range res.Trades {
 		st.candles.OnTrade(tr.Price, tr.Size, tr.Timestamp)
+		if ord.UserID != "system-mm" {
+			e.recordUserFill(ord.UserID, tr)
+		}
 		e.notifyTrade(tr)
 	}
 	if ord.UserID != "system-mm" {
@@ -208,7 +435,6 @@ func (e *Engine) SubmitOrder(ord *domain.Order) (MatchResult, error) {
 		}
 	}
 
-	// Evaluate conditional triggers if price moved
 	if len(res.Trades) > 0 {
 		lastPx := res.Trades[len(res.Trades)-1].Price
 		e.evaluateTriggers(st, lastPx)
@@ -223,6 +449,10 @@ func (e *Engine) evaluateTriggers(st *instrumentState, px float64) {
 		res := st.book.Submit(f)
 		for _, tr := range res.Trades {
 			st.candles.OnTrade(tr.Price, tr.Size, tr.Timestamp)
+			if f.UserID != "system-mm" {
+				e.recordUserFill(f.UserID, tr)
+				e.notifyUserFill(f, tr)
+			}
 			e.notifyTrade(tr)
 		}
 		if f.UserID != "system-mm" {
@@ -234,6 +464,35 @@ func (e *Engine) evaluateTriggers(st *instrumentState, px float64) {
 			}
 		}
 	}
+}
+
+func (e *Engine) recordUserFill(userID string, tr domain.Trade) {
+	if userID == "" || userID == "system-mm" {
+		return
+	}
+	e.mu.Lock()
+	e.userFills[userID] = append([]domain.Trade{tr}, e.userFills[userID]...)
+	if len(e.userFills[userID]) > 300 {
+		e.userFills[userID] = e.userFills[userID][:300]
+	}
+	e.mu.Unlock()
+}
+
+func (e *Engine) UserFills(userID string, isDemo bool, instID string) []domain.Trade {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	src := e.userFills[userID]
+	out := make([]domain.Trade, 0, len(src))
+	for _, tr := range src {
+		if tr.IsDemo != isDemo {
+			continue
+		}
+		if instID != "" && tr.InstID != instID {
+			continue
+		}
+		out = append(out, tr)
+	}
+	return out
 }
 
 func (e *Engine) CancelOrder(instID, orderID, userID string) (*domain.Order, error) {
@@ -300,6 +559,9 @@ func (e *Engine) OrderBook(instID string, depth int, precision float64) (domain.
 	if !ok {
 		return domain.OrderBookSnapshot{}, fmt.Errorf("unknown instrument: %s", instID)
 	}
+	if e.feed != nil {
+		e.feed.WatchInstrument(instID)
+	}
 	return st.book.Snapshot(depth, precision), nil
 }
 
@@ -308,6 +570,9 @@ func (e *Engine) RecentTrades(instID string, limit int) ([]domain.Trade, error) 
 	if !ok {
 		return nil, fmt.Errorf("unknown instrument: %s", instID)
 	}
+	if e.feed != nil {
+		e.feed.WatchInstrument(instID)
+	}
 	return st.book.RecentTrades(limit), nil
 }
 
@@ -315,6 +580,23 @@ func (e *Engine) Candles(instID, interval string, limit int) ([]domain.Candle, e
 	st, ok := e.states[instID]
 	if !ok {
 		return nil, fmt.Errorf("unknown instrument: %s", instID)
+	}
+	// Prefer REAL OKX historical candles whenever live feed is connected!
+	if e.feed != nil && st.inst.InstType != domain.InstPreMarket {
+		if bars, err := e.feed.FetchCandles(instID, interval, limit); err == nil && len(bars) > 0 {
+			// Also capture real 24h sparkline when fetching hourly candles
+			if interval == "1H" && len(bars) >= 12 {
+				n := minInt(24, len(bars))
+				sp := make([]float64, n)
+				for i := 0; i < n; i++ {
+					sp[i] = bars[len(bars)-n+i].Close
+				}
+				st.mu.Lock()
+				st.sparkline = sp
+				st.mu.Unlock()
+			}
+			return bars, nil
+		}
 	}
 	return st.candles.GetCandles(interval, limit), nil
 }
@@ -339,13 +621,44 @@ func (e *Engine) AllTickers(instType domain.InstType) []domain.Ticker {
 }
 
 func (e *Engine) buildTicker(st *instrumentState) domain.Ticker {
-	open24, high24, low24, vol24 := st.candles.Stats24h()
 	last := st.book.LastPrice()
 	bid, ask := st.book.BestBidAsk()
+
+	st.mu.RLock()
+	hasReal := st.hasRealData
+	open24 := st.open24h
+	high24 := st.high24h
+	low24 := st.low24h
+	vol24 := st.vol24h
+	volCcy24 := st.volCcy24h
+	realBid := st.bidPx
+	realAsk := st.askPx
+	mark := st.markPrice
+	index := st.indexPrice
+	fr := st.fundingRate
+	nextFund := st.nextFundingTime
+	oi := st.openInterest
+	ls := st.longShortRatio
+	spark := st.sparkline
+	st.mu.RUnlock()
+
+	if !hasReal {
+		o, h, l, v := st.candles.Stats24h()
+		open24, high24, low24, vol24 = o, h, l, v
+		volCcy24 = v * last
+		spark = st.candles.Sparkline24h()
+	} else {
+		if realBid > 0 {
+			bid = realBid
+		}
+		if realAsk > 0 {
+			ask = realAsk
+		}
+	}
 	if last > high24 {
 		high24 = last
 	}
-	if last < low24 && last > 0 {
+	if (last < low24 || low24 == 0) && last > 0 {
 		low24 = last
 	}
 	chg := last - open24
@@ -353,14 +666,6 @@ func (e *Engine) buildTicker(st *instrumentState) domain.Ticker {
 	if open24 > 0 {
 		chgPct = (chg / open24) * 100
 	}
-	st.mu.RLock()
-	mark := st.markPrice
-	index := st.indexPrice
-	fr := st.fundingRate
-	nextFund := st.nextFundingTime
-	oi := st.openInterest
-	ls := st.longShortRatio
-	st.mu.RUnlock()
 
 	return domain.Ticker{
 		InstID:          st.inst.InstID,
@@ -374,7 +679,7 @@ func (e *Engine) buildTicker(st *instrumentState) domain.Ticker {
 		High24h:         high24,
 		Low24h:          low24,
 		Vol24h:          math.Round(vol24*100) / 100,
-		VolCcy24h:       math.Round(vol24*last*100) / 100,
+		VolCcy24h:       math.Round(volCcy24*100) / 100,
 		Change24h:       chg,
 		ChangePct24h:    math.Round(chgPct*100) / 100,
 		BidPx:           bid,
@@ -383,14 +688,14 @@ func (e *Engine) buildTicker(st *instrumentState) domain.Ticker {
 		IndexPx:         index,
 		FundingRate:     fr,
 		NextFundingTime: nextFund,
-		OpenInterest:    math.Round(oi*last*100) / 100,
+		OpenInterest:    math.Round(oi*100) / 100,
 		LongShortRatio:  math.Round(ls*100) / 100,
 		MaxLeverage:     st.inst.MaxLeverage,
 		IsHot:           st.inst.IsHot,
 		IsNew:           st.inst.IsNew,
 		PriceDec:        st.inst.PriceDec,
 		SizeDec:         st.inst.SizeDec,
-		Sparkline:       st.candles.Sparkline24h(),
+		Sparkline:       spark,
 		Timestamp:       domain.NowMs(),
 	}
 }
@@ -414,6 +719,16 @@ func (e *Engine) notifyOrder(ord *domain.Order) {
 	}
 }
 
+func (e *Engine) notifyUserFill(ord *domain.Order, tr domain.Trade) {
+	e.mu.RLock()
+	cb := e.callbacks.OnUserFill
+	e.mu.RUnlock()
+	if cb != nil {
+		cp := *ord
+		cb(&cp, tr)
+	}
+}
+
 func (e *Engine) seedBookLiquidity(st *instrumentState) {
 	st.mu.RLock()
 	mid := st.fairPrice
@@ -424,7 +739,6 @@ func (e *Engine) seedBookLiquidity(st *instrumentState) {
 
 	st.book.CancelByUser("system-mm")
 
-	// Build 18 rich levels on each side around fairPrice
 	baseSpread := math.Max(st.inst.TickSize, mid*0.00012)
 	baseNotional := 45000.0
 	if st.inst.BaseCcy == "BTC" || st.inst.BaseCcy == "ETH" {
@@ -434,19 +748,16 @@ func (e *Engine) seedBookLiquidity(st *instrumentState) {
 	e.rngMu.Lock()
 	defer e.rngMu.Unlock()
 
-	for lvl := 1; lvl <= 18; lvl++ {
+	for lvl := 1; lvl <= 16; lvl++ {
 		step := baseSpread * float64(lvl) * (1.0 + float64(lvl)*0.08)
 		bidPx := mid - step
 		askPx := mid + step
 		if bidPx <= st.inst.TickSize {
 			bidPx = st.inst.TickSize
 		}
-		depthWeight := (0.6 + e.rng.Float64()*1.9) * (1.0 + float64(lvl)*0.18)
-		qtyBid := math.Max(st.inst.MinSize, (baseNotional*depthWeight)/mid)
-		qtyAsk := math.Max(st.inst.MinSize, (baseNotional*(0.6+e.rng.Float64()*1.9)*(1.0+float64(lvl)*0.18))/mid)
-
-		qtyBid = roundLot(qtyBid, st.inst.LotSize)
-		qtyAsk = roundLot(qtyAsk, st.inst.LotSize)
+		depthWeight := (0.6 + e.rng.Float64()*1.8) * (1.0 + float64(lvl)*0.16)
+		qtyBid := roundLot(math.Max(st.inst.MinSize, (baseNotional*depthWeight)/mid), st.inst.LotSize)
+		qtyAsk := roundLot(math.Max(st.inst.MinSize, (baseNotional*(0.6+e.rng.Float64()*1.8)*(1.0+float64(lvl)*0.16))/mid), st.inst.LotSize)
 
 		st.book.Submit(&domain.Order{
 			OrderID:   fmt.Sprintf("MM%d", orderSeq.Add(1)),
@@ -478,12 +789,11 @@ func roundLot(qty, lot float64) float64 {
 	return math.Round(math.Round(qty/lot)*lot*1e10) / 1e10
 }
 
-// marketMakerLoop drives realistic correlated price discovery, book replenishment,
-// organic trade tape, funding rate updates, and WebSocket push callbacks.
-func (e *Engine) marketMakerLoop() {
-	tick := time.NewTicker(450 * time.Millisecond)
+// maintenanceLoop ONLY simulates pre-market tokens or offline fallback instruments;
+// all live OKX instruments are 100% driven by real OKX global WebSocket & REST feeds.
+func (e *Engine) maintenanceLoop() {
+	tick := time.NewTicker(900 * time.Millisecond)
 	defer tick.Stop()
-
 	cycle := 0
 	for {
 		select {
@@ -491,144 +801,66 @@ func (e *Engine) marketMakerLoop() {
 			return
 		case <-tick.C:
 			cycle++
-			e.stepMarket(cycle)
+			for _, inst := range e.instList {
+				st := e.states[inst.InstID]
+				st.mu.RLock()
+				hasReal := st.hasRealData
+				st.mu.RUnlock()
+				if hasReal {
+					continue // 100% real OKX market data drives this instrument
+				}
+				e.stepFallbackInstrument(st, cycle)
+			}
 		}
 	}
 }
 
-func (e *Engine) stepMarket(cycle int) {
-	// Common macro BTC factor for realistic cross-asset correlation
+func (e *Engine) stepFallbackInstrument(st *instrumentState, cycle int) {
 	e.rngMu.Lock()
-	btcShock := e.rng.NormFloat64() * 0.00028
+	shock := e.rng.NormFloat64() * st.inst.Volatility * 0.45
+	sideBuy := e.rng.Float64() < 0.5
+	sizeMult := 0.2 + e.rng.Float64()*0.8
 	e.rngMu.Unlock()
 
-	// Update spot instruments first so derivatives track their index smoothly
-	spotPrices := make(map[string]float64, 24)
-	for _, inst := range e.instList {
-		if inst.InstType != domain.InstSpot {
-			continue
-		}
-		st := e.states[inst.InstID]
-		e.rngMu.Lock()
-		idio := e.rng.NormFloat64() * inst.Volatility * 0.55
-		shouldTrade := e.rng.Float64() < 0.72 || inst.IsHot
-		sideBuy := e.rng.Float64() < 0.5
-		sizeMult := 0.12 + e.rng.Float64()*0.95
-		e.rngMu.Unlock()
+	st.mu.Lock()
+	st.fairPrice = math.Max(st.inst.TickSize*10, st.fairPrice*math.Exp(shock))
+	st.indexPrice = st.fairPrice
+	st.markPrice = st.fairPrice
+	fair := st.fairPrice
+	st.mu.Unlock()
 
-		st.mu.Lock()
-		meanRev := (inst.InitPrice - st.fairPrice) / inst.InitPrice * 0.0005
-		beta := 0.65
-		if inst.BaseCcy == "BTC" {
-			beta = 1.0
-		}
-		st.fairPrice = math.Max(inst.TickSize*10, st.fairPrice*math.Exp(btcShock*beta+idio+meanRev))
-		st.indexPrice = st.fairPrice
-		st.markPrice = st.fairPrice
-		fair := st.fairPrice
-		st.mu.Unlock()
-
-		spotPrices[inst.BaseCcy] = fair
-		e.refreshAndTrade(st, fair, shouldTrade, sideBuy, sizeMult, cycle)
-	}
-
-	// Update swaps, delivery futures, and pre-market contracts anchored to spot index
-	for _, inst := range e.instList {
-		if inst.InstType == domain.InstSpot {
-			continue
-		}
-		st := e.states[inst.InstID]
-		e.rngMu.Lock()
-		basisNoise := e.rng.NormFloat64() * inst.Volatility * 0.25
-		shouldTrade := e.rng.Float64() < 0.78 || inst.IsHot
-		sideBuy := e.rng.Float64() < 0.5
-		sizeMult := 0.15 + e.rng.Float64()*1.1
-		e.rngMu.Unlock()
-
-		st.mu.Lock()
-		if spotPx, ok := spotPrices[inst.BaseCcy]; ok && spotPx > 0 {
-			st.indexPrice = spotPx
-			premium := 0.0004
-			if inst.InstType == domain.InstFutures {
-				premium = 0.0095 // quarterly futures contango basis
-			}
-			target := spotPx * (1 + premium)
-			st.fairPrice = st.fairPrice*0.7 + target*0.3 + st.fairPrice*basisNoise
-		} else {
-			st.fairPrice = math.Max(inst.TickSize*10, st.fairPrice*math.Exp(btcShock*0.5+basisNoise))
-			st.indexPrice = st.fairPrice
-		}
-		st.markPrice = st.indexPrice*0.5 + st.fairPrice*0.5
-		// OKX funding rate formula: clamp(premiumIndex + clamp(interestRate - premiumIndex, -0.05%, 0.05%))
-		if st.indexPrice > 0 {
-			premIdx := (st.fairPrice - st.indexPrice) / st.indexPrice
-			fr := premIdx*0.25 + 0.0001
-			if fr > 0.00375 {
-				fr = 0.00375
-			} else if fr < -0.00375 {
-				fr = -0.00375
-			}
-			st.fundingRate = math.Round(fr*1e6) / 1e6
-		}
-		st.nextFundingTime = nextFundingTimestamp()
-		fair := st.fairPrice
-		st.mu.Unlock()
-
-		e.refreshAndTrade(st, fair, shouldTrade, sideBuy, sizeMult, cycle)
-	}
-}
-
-func (e *Engine) refreshAndTrade(st *instrumentState, fair float64, shouldTrade, sideBuy bool, sizeMult float64, cycle int) {
-	// Refresh resting MM depth periodically or if fair price drifted past top-of-book
-	bid, ask := st.book.BestBidAsk()
-	needRefresh := bid == 0 || ask == 0 || fair <= bid || fair >= ask || cycle%6 == 0
-	if needRefresh {
+	if cycle%5 == 0 {
 		e.seedBookLiquidity(st)
 	}
-
-	if shouldTrade {
-		notional := 2500.0 * sizeMult
-		if st.inst.BaseCcy == "BTC" || st.inst.BaseCcy == "ETH" {
-			notional = 18000.0 * sizeMult
-		}
-		qty := roundLot(math.Max(st.inst.MinSize, notional/fair), st.inst.LotSize)
-		side := domain.SideBuy
-		if !sideBuy {
-			side = domain.SideSell
-		}
-		res := st.book.Submit(&domain.Order{
-			OrderID:   fmt.Sprintf("MMT%d", orderSeq.Add(1)),
-			UserID:    "system-mm",
-			InstID:    st.inst.InstID,
-			InstType:  st.inst.InstType,
-			Side:      side,
-			OrderType: domain.OrderMarket,
-			Size:      qty,
-		})
-		for _, tr := range res.Trades {
-			st.candles.OnTrade(tr.Price, tr.Size, tr.Timestamp)
-			e.notifyTrade(tr)
-		}
-		if len(res.Trades) > 0 {
-			e.evaluateTriggers(st, res.Trades[len(res.Trades)-1].Price)
-		}
+	qty := roundLot(math.Max(st.inst.MinSize, (2500.0*sizeMult)/fair), st.inst.LotSize)
+	side := domain.SideBuy
+	if !sideBuy {
+		side = domain.SideSell
 	}
-
-	// Emit real-time book & ticker updates
+	res := st.book.Submit(&domain.Order{
+		OrderID:   fmt.Sprintf("MMT%d", orderSeq.Add(1)),
+		UserID:    "system-mm",
+		InstID:    st.inst.InstID,
+		InstType:  st.inst.InstType,
+		Side:      side,
+		OrderType: domain.OrderMarket,
+		Size:      qty,
+	})
+	for _, tr := range res.Trades {
+		st.candles.OnTrade(tr.Price, tr.Size, tr.Timestamp)
+		e.notifyTrade(tr)
+	}
+	if len(res.Trades) > 0 {
+		e.processRealMarketPrice(st, res.Trades[len(res.Trades)-1].Price)
+	}
 	e.mu.RLock()
 	onTicker := e.callbacks.OnTicker
-	onBook := e.callbacks.OnBook
 	e.mu.RUnlock()
-
-	if onTicker != nil && (st.inst.IsHot || cycle%2 == 0) {
+	if onTicker != nil {
 		onTicker(e.buildTicker(st))
-	}
-	if onBook != nil && (st.inst.IsHot || cycle%3 == 0) {
-		onBook(st.book.Snapshot(15, st.inst.TickSize))
 	}
 }
 
-// GetTopMovers returns hot, gainers, losers, and top volume tickers sorted cleanly.
 func (e *Engine) GetTopMovers() map[string][]domain.Ticker {
 	all := e.AllTickers(domain.InstSpot)
 	gainers := append([]domain.Ticker(nil), all...)

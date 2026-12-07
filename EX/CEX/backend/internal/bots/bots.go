@@ -154,6 +154,21 @@ func (m *Manager) CreateBot(userID string, isDemo bool, req CreateBotRequest) (*
 		return nil, err
 	}
 
+	// Build exact arithmetic/geometric grid levels
+	levels := make([]float64, 0, req.GridCount+1)
+	if req.GridCount > 1 && req.UpperPrice > req.LowerPrice {
+		for i := 0; i <= req.GridCount; i++ {
+			var lv float64
+			if req.GridMode == "geometric" {
+				ratio := math.Pow(req.UpperPrice/req.LowerPrice, float64(i)/float64(req.GridCount))
+				lv = req.LowerPrice * ratio
+			} else {
+				lv = req.LowerPrice + (req.UpperPrice-req.LowerPrice)*float64(i)/float64(req.GridCount)
+			}
+			levels = append(levels, math.Round(lv*10000)/10000)
+		}
+	}
+
 	now := domain.NowMs()
 	bot := &domain.TradingBot{
 		BotID:        fmt.Sprintf("BOT%d", botSeq.Add(1)),
@@ -170,6 +185,17 @@ func (m *Manager) CreateBot(userID string, isDemo bool, req CreateBotRequest) (*
 		UpperPrice:   req.UpperPrice,
 		GridCount:    req.GridCount,
 		GridMode:     req.GridMode,
+		GridLevels:   levels,
+		Fills: []domain.BotFill{
+			{
+				FillID:    fmt.Sprintf("BF%d", botSeq.Add(1)),
+				Side:      domain.SideBuy,
+				Price:     curPx,
+				Size:      math.Round(((req.Investment*0.5)/curPx)*1e6) / 1e6,
+				Profit:    0,
+				Timestamp: now,
+			},
+		},
 		StopLoss:     req.StopLoss,
 		TakeProfit:   req.TakeProfit,
 		EntryPrice:   curPx,
@@ -232,15 +258,34 @@ func (m *Manager) stepBots() {
 		bot.CurrentPrice = px
 		bot.UpdatedAt = now
 
-		// Grid crossing arbitrage profit realization
+		// Grid crossing arbitrage profit realization with real per-fill ledger
 		if bot.Type == domain.BotSpotGrid || bot.Type == domain.BotFuturesGrid || bot.Type == domain.BotSpotDCA || bot.Type == domain.BotFuturesDCA {
 			newIdx := gridIndex(px, bot.LowerPrice, bot.UpperPrice, bot.GridCount)
 			prevIdx := m.lastGridIdx[id]
 			if newIdx != prevIdx {
 				crossings := int(math.Abs(float64(newIdx - prevIdx)))
 				gridStepPct := (bot.UpperPrice - bot.LowerPrice) / math.Max(bot.LowerPrice, 1) / float64(maxInt(1, bot.GridCount))
-				profitPerGrid := (bot.Investment / float64(maxInt(1, bot.GridCount))) * gridStepPct * bot.Leverage * 0.85
-				bot.RealizedPnL += math.Abs(profitPerGrid) * float64(crossings)
+				orderNotional := (bot.Investment / float64(maxInt(1, bot.GridCount))) * bot.Leverage
+				fillSide := domain.SideBuy
+				profit := 0.0
+				if newIdx > prevIdx {
+					// Price rose across grid level -> Sell high & realize grid arbitrage profit!
+					fillSide = domain.SideSell
+					profit = math.Round(orderNotional*gridStepPct*0.92*float64(crossings)*10000) / 10000
+					bot.RealizedPnL += profit
+				}
+				fill := domain.BotFill{
+					FillID:    fmt.Sprintf("BF%d", botSeq.Add(1)),
+					Side:      fillSide,
+					Price:     px,
+					Size:      math.Round((orderNotional/px)*1e6) / 1e6,
+					Profit:    profit,
+					Timestamp: now,
+				}
+				bot.Fills = append([]domain.BotFill{fill}, bot.Fills...)
+				if len(bot.Fills) > 40 {
+					bot.Fills = bot.Fills[:40]
+				}
 				bot.MatchedTrades += crossings
 				m.lastGridIdx[id] = newIdx
 			}

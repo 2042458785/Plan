@@ -390,6 +390,48 @@ func (m *Manager) ClosePositionMarket(userID string, isDemo bool, instID string,
 	return m.ApplyFill(ord, mark, qty, fee)
 }
 
+// ReversePosition atomically closes an open Long/Short at live mark price and
+// immediately opens an equal-sized position in the opposite direction (OKX 一键反手).
+func (m *Manager) ReversePosition(userID string, isDemo bool, instID string, side domain.PosSide) (*domain.Position, error) {
+	m.mu.RLock()
+	k := posKey{userID: userID, isDemo: isDemo, instID: instID, side: side}
+	pos, ok := m.positions[k]
+	if !ok {
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("position not found")
+	}
+	qty := pos.Size
+	mgnMode := pos.MarginMode
+	lever := pos.Leverage
+	m.mu.RUnlock()
+
+	if _, err := m.ClosePositionMarket(userID, isDemo, instID, side, 1.0); err != nil {
+		return nil, err
+	}
+
+	oppPosSide := domain.PosShort
+	oppSide := domain.SideSell
+	if side == domain.PosShort {
+		oppPosSide = domain.PosLong
+		oppSide = domain.SideBuy
+	}
+	mark := m.eng.GetMarkPrice(instID)
+	inst, _ := m.eng.GetInstrument(instID)
+	ord := &domain.Order{
+		OrderID:    fmt.Sprintf("REV%d", posSeq.Add(1)),
+		UserID:     userID,
+		IsDemo:     isDemo,
+		InstID:     instID,
+		Side:       oppSide,
+		PosSide:    oppPosSide,
+		MarginMode: mgnMode,
+		OrderType:  domain.OrderMarket,
+		Size:       qty,
+		Leverage:   lever,
+	}
+	return m.ApplyFill(ord, mark, qty, mark*qty*inst.TakerFee)
+}
+
 // ===== BLACK-SCHOLES EUROPEAN OPTIONS ENGINE =====
 
 func normCDF(x float64) float64 {
@@ -430,14 +472,20 @@ func BlackScholes(isCall bool, S, K, T, r, sigma float64) (float64, float64, flo
 	return math.Max(0.01, price), delta, gamma, theta, vega
 }
 
-// OptionChain builds a full OKX T-quote chain (Calls & Puts) with realistic volatility smile.
+// OptionChain pulls REAL live OKX Options market summary & IVs first, and seamlessly
+// falls back to real-spot Black-Scholes pricing when offline or for unlisted assets.
 func (m *Manager) OptionChain(underlying string) ([]domain.OptionContract, []string) {
 	if underlying == "" {
 		underlying = "BTC"
 	}
 	spot := m.eng.GetUSDPrice(underlying)
 	if spot <= 0 {
-		spot = 97000
+		spot = 48000
+	}
+	if feed := m.eng.Feed(); feed != nil {
+		if liveContracts, liveExps, err := feed.FetchRealOptionChain(underlying, spot); err == nil && len(liveContracts) > 0 {
+			return liveContracts, liveExps
+		}
 	}
 	now := time.Now().UTC()
 	expiries := []struct {

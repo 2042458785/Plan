@@ -73,6 +73,43 @@ func (m *Manager) ListAds(side, cryptoCcy, fiatCcy string) []domain.P2PAd {
 	return out
 }
 
+// PublishAd allows a user to publish their own P2P Buy or Sell merchant advertisement.
+func (m *Manager) PublishAd(merchantName, side, cryptoCcy, fiatCcy string, price, available, minLimit, maxLimit float64, methods []string, terms string) (*domain.P2PAd, error) {
+	if price <= 0 || available <= 0 {
+		return nil, fmt.Errorf("price and available quantity must be positive")
+	}
+	if side != "buy" && side != "sell" {
+		return nil, fmt.Errorf("side must be buy or sell")
+	}
+	if len(methods) == 0 {
+		methods = []string{"支付宝", "银行卡"}
+	}
+	if terms == "" {
+		terms = "实名安全交易，在线秒放币。"
+	}
+	ad := domain.P2PAd{
+		AdID:           fmt.Sprintf("AD-U%d", p2pSeq.Add(1)),
+		MerchantName:   merchantName,
+		Verified:       true,
+		Orders30d:      1,
+		CompletionRate: 100.0,
+		AvgReleaseMin:  2,
+		Side:           side,
+		CryptoCcy:      cryptoCcy,
+		FiatCcy:        fiatCcy,
+		Price:          price,
+		Available:      available,
+		MinLimit:       minLimit,
+		MaxLimit:       maxLimit,
+		PaymentMethods: methods,
+		Terms:          terms,
+	}
+	m.mu.Lock()
+	m.ads = append([]domain.P2PAd{ad}, m.ads...)
+	m.mu.Unlock()
+	return &ad, nil
+}
+
 func (m *Manager) CreateOrder(userID string, isDemo bool, adID string, fiatAmount float64, paymentMethod string) (*domain.P2POrder, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

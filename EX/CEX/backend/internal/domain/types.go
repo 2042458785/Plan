@@ -359,6 +359,35 @@ const (
 	BotSignal         BotType = "signal"
 )
 
+type BotFill struct {
+	FillID    string  `json:"fillId"`
+	Side      Side    `json:"side"`
+	Price     float64 `json:"px"`
+	Size      float64 `json:"sz"`
+	Profit    float64 `json:"profit"`
+	Timestamp int64   `json:"ts"`
+}
+
+type TWAPJob struct {
+	TwapID          string     `json:"twapId"`
+	UserID          string     `json:"userId"`
+	IsDemo          bool       `json:"isDemo"`
+	InstID          string     `json:"instId"`
+	Side            Side       `json:"side"`
+	PosSide         PosSide    `json:"posSide"`
+	MarginMode      MarginMode `json:"tdMode"`
+	Leverage        float64    `json:"lever"`
+	TotalSize       float64    `json:"totalSz"`
+	FilledSize      float64    `json:"filledSz"`
+	Slices          int        `json:"slices"`
+	CompletedSlices int        `json:"completedSlices"`
+	IntervalSec     int        `json:"intervalSec"`
+	AvgPrice        float64    `json:"avgPx"`
+	State           string     `json:"state"` // running, completed, canceled
+	CreatedAt       int64      `json:"cTime"`
+	UpdatedAt       int64      `json:"uTime"`
+}
+
 type TradingBot struct {
 	BotID          string             `json:"botId"`
 	UserID         string             `json:"userId"`
@@ -374,6 +403,8 @@ type TradingBot struct {
 	UpperPrice     float64            `json:"upperPx"`
 	GridCount      int                `json:"gridCount"`
 	GridMode       string             `json:"gridMode"` // arithmetic, geometric
+	GridLevels     []float64          `json:"gridLevels,omitempty"`
+	Fills          []BotFill          `json:"fills,omitempty"`
 	TriggerPrice   float64            `json:"triggerPx,omitempty"`
 	StopLoss       float64            `json:"slPx,omitempty"`
 	TakeProfit     float64            `json:"tpPx,omitempty"`

@@ -16,6 +16,7 @@ import (
 func main() {
 	addr := flag.String("addr", ":8090", "HTTP/WS listen address")
 	staticDir := flag.String("static", "", "Optional frontend dist directory to serve")
+	statePath := flag.String("state", "data/cex_state.json", "Persistent state snapshot file")
 	flag.Parse()
 
 	if envAddr := os.Getenv("CEX_ADDR"); envAddr != "" {
@@ -25,7 +26,7 @@ func main() {
 		*staticDir = envStatic
 	}
 
-	srv := api.NewServer(*staticDir)
+	srv := api.NewServerWithStore(*staticDir, *statePath)
 	srv.Start()
 	defer srv.Stop()
 

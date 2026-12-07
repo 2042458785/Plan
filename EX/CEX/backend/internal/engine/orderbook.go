@@ -30,6 +30,8 @@ type OrderBook struct {
 	askPrices  []int64 // ascending
 	orderIndex map[string]*domain.Order
 	triggers   map[string]*domain.Order // conditional trigger / trailing stop orders
+	extBids    []domain.PriceLevel      // live external L2 market depth (OKX global)
+	extAsks    []domain.PriceLevel
 	lastPrice  float64
 	trades     []domain.Trade // ring buffer of last 200 trades
 }
@@ -558,6 +560,166 @@ func (ob *OrderBook) SetLastPrice(px float64) {
 	}
 }
 
+func (ob *OrderBook) SetExternalBook(bids, asks []domain.PriceLevel) {
+	ob.mu.Lock()
+	defer ob.mu.Unlock()
+	if len(bids) > 0 {
+		ob.extBids = bids
+	}
+	if len(asks) > 0 {
+		ob.extAsks = asks
+	}
+}
+
+func (ob *OrderBook) RecordExternalTrade(tr domain.Trade) {
+	ob.mu.Lock()
+	defer ob.mu.Unlock()
+	if tr.Price > 0 {
+		ob.lastPrice = tr.Price
+	}
+	ob.recordTradeLocked(tr)
+}
+
+// MatchAgainstMarketPrice fills any resting user Limit / Post-Only / Iceberg orders
+// whose limit price is crossed by the real live global market price.
+func (ob *OrderBook) MatchAgainstMarketPrice(marketPx float64) []MatchResult {
+	if marketPx <= 0 {
+		return nil
+	}
+	ob.mu.Lock()
+	defer ob.mu.Unlock()
+
+	now := domain.NowMs()
+	var results []MatchResult
+	mktTicks := ob.priceToTicks(marketPx)
+
+	// Fill resting user BUYs where bid >= marketPx
+	for len(ob.bidPrices) > 0 && ob.bidPrices[0] >= mktTicks {
+		pt := ob.bidPrices[0]
+		q := ob.bids[pt]
+		kept := q.orders[:0]
+		var remVol float64
+		for _, ord := range q.orders {
+			if ord.UserID == "system-mm" {
+				kept = append(kept, ord)
+				remVol += ord.Remaining()
+				continue
+			}
+			fillQty := ord.Remaining()
+			fillPx := math.Min(ord.Price, marketPx)
+			ord.AvgFillPrice = (ord.AvgFillPrice*ord.FilledSize + fillPx*fillQty) / (ord.FilledSize + fillQty)
+			ord.FilledSize += fillQty
+			fee := fillQty * fillPx * ob.inst.MakerFee
+			ord.Fee += fee
+			ord.FeeCcy = ob.inst.QuoteCcy
+			ord.UpdatedAt = now
+			delete(ob.orderIndex, ord.OrderID)
+
+			tr := domain.Trade{
+				TradeID:      fmt.Sprintf("T%d", tradeSeq.Add(1)),
+				InstID:       ob.inst.InstID,
+				Price:        fillPx,
+				Size:         fillQty,
+				Side:         ord.Side,
+				MakerOrderID: ord.OrderID,
+				TakerOrderID: "GLOBAL-MKT",
+				MakerUserID:  ord.UserID,
+				TakerUserID:  "global-liquidity",
+				MakerFee:     fee,
+				TakerFee:     fee,
+				IsDemo:       ord.IsDemo,
+				Timestamp:    now,
+			}
+			ob.recordTradeLocked(tr)
+
+			if ord.HiddenRemain > 1e-12 {
+				refill := math.Min(ord.VisibleSize, ord.HiddenRemain)
+				ord.HiddenRemain -= refill
+				ord.Size += refill
+				ord.State = domain.OrderPartiallyFilled
+				kept = append(kept, ord)
+				remVol += refill
+				ob.orderIndex[ord.OrderID] = ord
+			} else {
+				ord.State = domain.OrderFilled
+			}
+			results = append(results, MatchResult{Order: ord, Trades: []domain.Trade{tr}})
+		}
+		if len(kept) == 0 {
+			delete(ob.bids, pt)
+			ob.bidPrices = ob.bidPrices[1:]
+		} else {
+			q.orders = kept
+			q.volume = remVol
+			break
+		}
+	}
+
+	// Fill resting user SELLs where ask <= marketPx
+	for len(ob.askPrices) > 0 && ob.askPrices[0] <= mktTicks {
+		pt := ob.askPrices[0]
+		q := ob.asks[pt]
+		kept := q.orders[:0]
+		var remVol float64
+		for _, ord := range q.orders {
+			if ord.UserID == "system-mm" {
+				kept = append(kept, ord)
+				remVol += ord.Remaining()
+				continue
+			}
+			fillQty := ord.Remaining()
+			fillPx := math.Max(ord.Price, marketPx)
+			ord.AvgFillPrice = (ord.AvgFillPrice*ord.FilledSize + fillPx*fillQty) / (ord.FilledSize + fillQty)
+			ord.FilledSize += fillQty
+			fee := fillQty * fillPx * ob.inst.MakerFee
+			ord.Fee += fee
+			ord.FeeCcy = ob.inst.QuoteCcy
+			ord.UpdatedAt = now
+			delete(ob.orderIndex, ord.OrderID)
+
+			tr := domain.Trade{
+				TradeID:      fmt.Sprintf("T%d", tradeSeq.Add(1)),
+				InstID:       ob.inst.InstID,
+				Price:        fillPx,
+				Size:         fillQty,
+				Side:         ord.Side,
+				MakerOrderID: ord.OrderID,
+				TakerOrderID: "GLOBAL-MKT",
+				MakerUserID:  ord.UserID,
+				TakerUserID:  "global-liquidity",
+				MakerFee:     fee,
+				TakerFee:     fee,
+				IsDemo:       ord.IsDemo,
+				Timestamp:    now,
+			}
+			ob.recordTradeLocked(tr)
+
+			if ord.HiddenRemain > 1e-12 {
+				refill := math.Min(ord.VisibleSize, ord.HiddenRemain)
+				ord.HiddenRemain -= refill
+				ord.Size += refill
+				ord.State = domain.OrderPartiallyFilled
+				kept = append(kept, ord)
+				remVol += refill
+				ob.orderIndex[ord.OrderID] = ord
+			} else {
+				ord.State = domain.OrderFilled
+			}
+			results = append(results, MatchResult{Order: ord, Trades: []domain.Trade{tr}})
+		}
+		if len(kept) == 0 {
+			delete(ob.asks, pt)
+			ob.askPrices = ob.askPrices[1:]
+		} else {
+			q.orders = kept
+			q.volume = remVol
+			break
+		}
+	}
+
+	return results
+}
+
 // Snapshot returns aggregated L2 order book depth up to `depth` levels per side.
 func (ob *OrderBook) Snapshot(depth int, precision float64) domain.OrderBookSnapshot {
 	ob.mu.RLock()
@@ -572,6 +734,12 @@ func (ob *OrderBook) Snapshot(depth int, precision float64) domain.OrderBookSnap
 
 	bids := aggregateLevels(ob.bids, ob.bidPrices, depth, precision, true)
 	asks := aggregateLevels(ob.asks, ob.askPrices, depth, precision, false)
+
+	// When real live global depth from OKX is available, merge external depth + local user resting orders
+	if len(ob.extBids) > 0 && len(ob.extAsks) > 0 {
+		bids = mergeAndAggregate(ob.extBids, ob.bids, ob.bidPrices, depth, precision, true)
+		asks = mergeAndAggregate(ob.extAsks, ob.asks, ob.askPrices, depth, precision, false)
+	}
 
 	var bestBid, bestAsk float64
 	if len(bids) > 0 {
@@ -647,6 +815,64 @@ func aggregateLevels(m map[int64]*orderQueue, prices []int64, depth int, precisi
 				Count: len(q.orders),
 			})
 		}
+	}
+	return out
+}
+
+func mergeAndAggregate(ext []domain.PriceLevel, local map[int64]*orderQueue, localPrices []int64, depth int, precision float64, isBid bool) []domain.PriceLevel {
+	buckets := make(map[float64]*domain.PriceLevel, depth*2)
+	add := func(px, sz float64, cnt int) {
+		if sz <= 1e-12 || px <= 0 {
+			return
+		}
+		var bpx float64
+		if isBid {
+			bpx = math.Floor(px/precision+1e-9) * precision
+		} else {
+			bpx = math.Ceil(px/precision-1e-9) * precision
+		}
+		bpx = math.Round(bpx*1e10) / 1e10
+		if cur, ok := buckets[bpx]; ok {
+			cur.Size += sz
+			cur.Count += cnt
+		} else {
+			buckets[bpx] = &domain.PriceLevel{Price: bpx, Size: sz, Count: cnt}
+		}
+	}
+
+	for _, lvl := range ext {
+		add(lvl.Price, lvl.Size, lvl.Count)
+	}
+	// Overlay resting user orders (excluding system-mm) so user orders appear in the real live book
+	for _, pt := range localPrices {
+		q := local[pt]
+		for _, o := range q.orders {
+			if o.UserID != "system-mm" {
+				add(o.Price, o.Remaining(), 1)
+			}
+		}
+	}
+
+	keys := make([]float64, 0, len(buckets))
+	for k := range buckets {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if isBid {
+			return keys[i] > keys[j]
+		}
+		return keys[i] < keys[j]
+	})
+	if len(keys) > depth {
+		keys = keys[:depth]
+	}
+	out := make([]domain.PriceLevel, 0, len(keys))
+	var cum float64
+	for _, k := range keys {
+		lvl := buckets[k]
+		cum += lvl.Size
+		lvl.Total = cum
+		out = append(out, *lvl)
 	}
 	return out
 }
