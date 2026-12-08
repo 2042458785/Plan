@@ -16,6 +16,8 @@
   --brand-lime: #bcff2f;
   --btn-primary-bg: #ffffff;
   --btn-primary-fg: #000000;
+  --up-rgb: 0 184 101;
+  --down-rgb: 246 70 93;
   --up-color: #00b865;
   --down-color: #f6465d;
 }
@@ -33,11 +35,15 @@ html:not(.dark) {
   --text-tertiary: #8a92a0;
   --btn-primary-bg: #111111;
   --btn-primary-fg: #ffffff;
+  --up-rgb: 0 163 90;
+  --down-rgb: 224 54 76;
   --up-color: #00a35a;
   --down-color: #e0364c;
 }
 
 html.asia-colors {
+  --up-rgb: 246 70 93;
+  --down-rgb: 0 184 101;
   --up-color: #f6465d;
   --down-color: #00b865;
 }
@@ -52,22 +58,6 @@ body {
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
-}
-
-.text-up {
-  color: var(--up-color);
-}
-
-.text-down {
-  color: var(--down-color);
-}
-
-.bg-up {
-  background-color: var(--up-color);
-}
-
-.bg-down {
-  background-color: var(--down-color);
 }
 
 .okx-panel {

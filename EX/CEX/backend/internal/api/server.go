@@ -377,9 +377,15 @@ func corsMiddleware(next http.Handler) http.Handler {
 func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request) {
 	p := filepath.Join(s.StaticDir, filepath.Clean(r.URL.Path))
 	if info, err := os.Stat(p); err == nil && !info.IsDir() {
+		if strings.HasPrefix(r.URL.Path, "/assets/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
 		http.ServeFile(w, r, p)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Expires", "0")
 	http.ServeFile(w, r, filepath.Join(s.StaticDir, "index.html"))
 }
 

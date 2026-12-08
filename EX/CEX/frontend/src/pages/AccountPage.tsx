@@ -169,7 +169,7 @@ export const AccountPage: React.FC = () => {
               key={tb.id}
               onClick={() => setTab(tb.id)}
               className={`px-3.5 py-1.5 rounded-full font-bold transition ${
-                tab === tb.id ? 'bg-[#bcff2f] text-black' : 'bg-[var(--bg-lv2)] text-[var(--text-secondary)]'
+                tab === tb.id ? 'bg-white text-black' : 'bg-[var(--bg-lv2)] text-[var(--text-secondary)] hover:text-white'
               }`}
             >
               {tb.label}
@@ -226,7 +226,7 @@ export const AccountPage: React.FC = () => {
                     <button
                       key={lv}
                       onClick={() => upgradeKYC(lv)}
-                      className={`p-3 rounded-xl border text-left transition ${done ? 'bg-up/15 border-up' : 'bg-[var(--bg-lv3)] border-[var(--border-strong)] hover:border-[#bcff2f]'}`}
+                      className={`p-3 rounded-xl border text-left transition ${done ? 'bg-up/15 border-up' : 'bg-[var(--bg-lv3)] border-[var(--border-strong)] hover:border-white'}`}
                     >
                       <div className="font-bold">KYC Lv.{lv}</div>
                       <div className="text-[10px] text-[var(--text-tertiary)] mt-0.5">

@@ -233,15 +233,23 @@ func (f *OKXFeed) hydrateAllREST() bool {
 					continue
 				}
 				matched++
+				last := pf(d.Last)
+				vol24 := pf(d.Vol24h)
+				volCcy := pf(d.VolCcy24h)
+				// For OKX SWAP/FUTURES, volCcy24h is denominated in base coins (e.g. BTC/PEPE), not USD.
+				if (it == "SWAP" || it == "FUTURES") && last > 0 && volCcy > 0 {
+					vol24 = volCcy
+					volCcy = volCcy * last
+				}
 				if f.cb.OnTicker != nil {
 					f.cb.OnTicker(RealTick{
 						InstID:    d.InstID,
-						Last:      pf(d.Last),
+						Last:      last,
 						Open24h:   pf(d.Open24h),
 						High24h:   pf(d.High24h),
 						Low24h:    pf(d.Low24h),
-						Vol24h:    pf(d.Vol24h),
-						VolCcy24h: pf(d.VolCcy24h),
+						Vol24h:    vol24,
+						VolCcy24h: volCcy,
 						BidPx:     pf(d.BidPx),
 						AskPx:     pf(d.AskPx),
 						Timestamp: pi(d.TS),
@@ -748,14 +756,21 @@ func (f *OKXFeed) handleWSMessage(raw []byte) {
 				TS        string `json:"ts"`
 			}
 			if json.Unmarshal(item, &d) == nil && d.InstID != "" && f.cb.OnTicker != nil {
+				last := pf(d.Last)
+				vol24 := pf(d.Vol24h)
+				volCcy := pf(d.VolCcy24h)
+				if inst, ok := f.tracked[d.InstID]; ok && (inst.InstType == domain.InstSwap || inst.InstType == domain.InstFutures) && last > 0 && volCcy > 0 {
+					vol24 = volCcy
+					volCcy = volCcy * last
+				}
 				f.cb.OnTicker(RealTick{
 					InstID:    d.InstID,
-					Last:      pf(d.Last),
+					Last:      last,
 					Open24h:   pf(d.Open24h),
 					High24h:   pf(d.High24h),
 					Low24h:    pf(d.Low24h),
-					Vol24h:    pf(d.Vol24h),
-					VolCcy24h: pf(d.VolCcy24h),
+					Vol24h:    vol24,
+					VolCcy24h: volCcy,
 					BidPx:     pf(d.BidPx),
 					AskPx:     pf(d.AskPx),
 					Timestamp: pi(d.TS),

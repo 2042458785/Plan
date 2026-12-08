@@ -139,7 +139,7 @@ export const BotsPage: React.FC = () => {
               key={tb.id}
               onClick={() => setTab(tb.id)}
               className={`px-4 py-1.5 rounded-full text-xs font-bold transition ${
-                tab === tb.id ? 'bg-[#bcff2f] text-black' : 'bg-[var(--bg-lv2)] text-[var(--text-secondary)]'
+                tab === tb.id ? 'bg-white text-black' : 'bg-[var(--bg-lv2)] text-[var(--text-secondary)] hover:text-white'
               }`}
             >
               {tb.label}

@@ -180,10 +180,16 @@ func (e *Engine) onRealTicker(rt marketfeed.RealTick) {
 	if st.inst.InstType == domain.InstSpot {
 		st.indexPrice = rt.Last
 		st.markPrice = rt.Last
-	} else if st.markPrice == st.inst.InitPrice || st.markPrice <= 0 {
-		st.markPrice = rt.Last
-		st.indexPrice = rt.Last
+	} else {
+		if st.markPrice == st.inst.InitPrice || st.markPrice <= 0 {
+			st.markPrice = rt.Last
+		}
+		if st.indexPrice == st.inst.InitPrice || st.indexPrice <= 0 {
+			st.indexPrice = rt.Last
+		}
 	}
+	baseCcy := st.inst.BaseCcy
+	isSpot := st.inst.InstType == domain.InstSpot
 	// Update rolling 24-point sparkline from real ticks
 	if len(st.sparkline) == 0 {
 		st.sparkline = []float64{st.open24h, (st.open24h + rt.Last) / 2, rt.Last}
@@ -194,6 +200,17 @@ func (e *Engine) onRealTicker(rt marketfeed.RealTick) {
 		}
 	}
 	st.mu.Unlock()
+
+	// Propagate live Spot price as real Index Price for matching derivatives (SWAP / FUTURES)
+	if isSpot && rt.Last > 0 {
+		for _, dst := range e.states {
+			if dst.inst.BaseCcy == baseCcy && dst.inst.InstType != domain.InstSpot {
+				dst.mu.Lock()
+				dst.indexPrice = rt.Last
+				dst.mu.Unlock()
+			}
+		}
+	}
 
 	st.book.SetLastPrice(rt.Last)
 	// Keep local MM anchor aligned with real global price so market orders fill at exact real price!
@@ -256,6 +273,9 @@ func (e *Engine) onRealMark(instID string, markPx float64) {
 	}
 	st.mu.Lock()
 	st.markPrice = markPx
+	if st.indexPrice == st.inst.InitPrice || st.indexPrice <= 0 {
+		st.indexPrice = markPx
+	}
 	st.mu.Unlock()
 }
 

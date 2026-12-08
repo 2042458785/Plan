@@ -259,7 +259,7 @@ export const AssetsPage: React.FC = () => {
             key={tb.id}
             onClick={() => setTab(tb.id)}
             className={`px-4 py-1.5 rounded-full font-bold transition ${
-              tab === tb.id ? 'bg-[#bcff2f] text-black' : 'bg-[var(--bg-lv2)] text-[var(--text-secondary)]'
+              tab === tb.id ? 'bg-white text-black' : 'bg-[var(--bg-lv2)] text-[var(--text-secondary)] hover:text-white'
             }`}
           >
             {tb.label}
@@ -410,7 +410,7 @@ export const AssetsPage: React.FC = () => {
               </div>
               <button
                 onClick={verifyMerkleInBrowser}
-                className="px-6 py-3 rounded-xl bg-[#bcff2f] hover:brightness-95 text-black font-black text-xs flex items-center gap-2"
+                className="px-6 py-3 rounded-full okx-btn-primary text-xs flex items-center gap-2"
               >
                 <CheckCircle2 className="w-4 h-4" />
                 {t('立即本地执行 SHA-256 验真', 'Run Browser SHA-256 Verification')}

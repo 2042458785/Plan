@@ -86,7 +86,7 @@ export const CopyTradingPage: React.FC = () => {
               key={s.id}
               onClick={() => setSortBy(s.id)}
               className={`px-3.5 py-1.5 rounded-full font-bold transition ${
-                sortBy === s.id ? 'bg-[#bcff2f] text-black' : 'bg-[var(--bg-lv2)] text-[var(--text-secondary)]'
+                sortBy === s.id ? 'bg-white text-black' : 'bg-[var(--bg-lv2)] text-[var(--text-secondary)] hover:text-white'
               }`}
             >
               {s.label}

@@ -5,6 +5,8 @@ export default {
   theme: {
     extend: {
       colors: {
+        up: 'rgb(var(--up-rgb) / <alpha-value>)',
+        down: 'rgb(var(--down-rgb) / <alpha-value>)',
         okx: {
           black: '#000000',
           lv0: '#0D0D0D',

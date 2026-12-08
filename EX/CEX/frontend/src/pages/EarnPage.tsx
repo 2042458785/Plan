@@ -136,7 +136,7 @@ export const EarnPage: React.FC = () => {
               key={tb.id}
               onClick={() => setSection(tb.id)}
               className={`px-3.5 py-1.5 rounded-full font-bold transition ${
-                section === tb.id ? 'bg-[#bcff2f] text-black' : 'bg-[var(--bg-lv2)] text-[var(--text-secondary)]'
+                section === tb.id ? 'bg-white text-black' : 'bg-[var(--bg-lv2)] text-[var(--text-secondary)] hover:text-white'
               }`}
             >
               {tb.label}
