@@ -5,6 +5,7 @@ export function setAuthToken(tok: string) {
   authToken = tok
   if (tok) localStorage.setItem('okx_cex_token', tok)
   else localStorage.removeItem('okx_cex_token')
+  exchangeWS.authenticate(tok)
 }
 
 export function setDemoHeader(enabled: boolean) {
@@ -56,7 +57,8 @@ class ExchangeWS {
       return
     }
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const url = `${proto}//${window.location.host}/ws/v5/public`
+    const qs = authToken ? `?token=${encodeURIComponent(authToken)}` : ''
+    const url = `${proto}//${window.location.host}/ws/v5/public${qs}`
     try {
       this.ws = new WebSocket(url)
     } catch {
@@ -66,6 +68,9 @@ class ExchangeWS {
 
     this.ws.onopen = () => {
       this.connected = true
+      if (authToken) {
+        this.ws?.send(JSON.stringify({ op: 'login', token: authToken }))
+      }
       if (this.subs.size > 0) {
         const args = Array.from(this.subs).map((k) => {
           const [channel, instId] = k.split(':')
@@ -127,6 +132,12 @@ class ExchangeWS {
           args: [instId === '*' ? { channel } : { channel, instId }],
         })
       )
+    }
+  }
+
+  authenticate(token: string) {
+    if (token && this.ws && this.connected && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ op: 'login', token }))
     }
   }
 

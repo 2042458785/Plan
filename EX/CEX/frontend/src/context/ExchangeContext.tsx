@@ -36,19 +36,75 @@ interface ExchangeContextValue {
 
 const ExchangeContext = createContext<ExchangeContextValue | null>(null)
 
+const VALID_PAGES: PageKey[] = [
+  'home',
+  'markets',
+  'trade',
+  'options',
+  'events',
+  'convert',
+  'bots',
+  'copy',
+  'earn',
+  'p2p',
+  'assets',
+  'account',
+]
+
+function parseRouteFromURL(): { page: PageKey; instId?: string } {
+  const parts = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean)
+  if (parts.length === 0) return { page: 'home' }
+  const first = parts[0] as PageKey
+  if (first === 'trade') {
+    return { page: 'trade', instId: parts[1] ? decodeURIComponent(parts[1]) : undefined }
+  }
+  if (VALID_PAGES.includes(first)) {
+    return { page: first }
+  }
+  return { page: 'home' }
+}
+
+function routeToPath(p: PageKey, instId?: string): string {
+  if (p === 'home') return '/'
+  if (p === 'trade') return `/trade/${encodeURIComponent(instId || 'BTC-USDT-SWAP')}`
+  return `/${p}`
+}
+
 export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [page, setPage] = useState<PageKey>('home')
-  const [selectedInst, setSelectedInst] = useState<string>('BTC-USDT-SWAP')
+  const initialRoute = parseRouteFromURL()
+  const [page, setPageState] = useState<PageKey>(initialRoute.page)
+  const [selectedInst, setSelectedInst] = useState<string>(initialRoute.instId || 'BTC-USDT-SWAP')
   const [tickers, setTickers] = useState<Record<string, Ticker>>({})
   const [user, setUser] = useState<UserProfile | null>(null)
   const [overview, setOverview] = useState<AccountOverview | null>(null)
   const [demoMode, setDemoMode] = useState<boolean>(() => localStorage.getItem('okx_cex_demo') === '1')
-  const [lang, setLang] = useState<'zh' | 'en'>('zh')
+  const [lang, setLang] = useState<'zh' | 'en'>(() => (localStorage.getItem('okx_cex_lang') === 'en' ? 'en' : 'zh'))
   const [darkMode, setDarkMode] = useState<boolean>(true)
   const [asiaColors, setAsiaColors] = useState<boolean>(false)
   const [hideBalances, setHideBalances] = useState<boolean>(false)
   const [wsLive, setWsLive] = useState<boolean>(false)
   const [toasts, setToasts] = useState<ToastItem[]>([])
+
+  const setPage = useCallback(
+    (next: PageKey) => {
+      setPageState(next)
+      const target = routeToPath(next, selectedInst)
+      if (window.location.pathname !== target) {
+        window.history.pushState(null, '', target)
+      }
+    },
+    [selectedInst]
+  )
+
+  useEffect(() => {
+    const onPop = () => {
+      const r = parseRouteFromURL()
+      setPageState(r.page)
+      if (r.instId) setSelectedInst(r.instId)
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
 
   const notify = useCallback((text: string, type: 'success' | 'error' | 'info' = 'success') => {
     const id = Date.now() + Math.random()
@@ -111,8 +167,11 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           [msg.data.instId]: msg.data,
         }))
       } else if (msg.arg.channel === 'alerts' && msg.data?.instId) {
+        const isEn = localStorage.getItem('okx_cex_lang') === 'en'
         notify(
-          `🔔 价格预警触发：${msg.data.instId} 已达到 $${msg.data.targetPx} ${msg.data.note ? `(${msg.data.note})` : ''}`,
+          !isEn
+            ? `🔔 价格预警触发：${msg.data.instId} 已达到 $${msg.data.targetPx} ${msg.data.note ? `(${msg.data.note})` : ''}`
+            : `🔔 Price Alert: ${msg.data.instId} reached $${msg.data.targetPx} ${msg.data.note ? `(${msg.data.note})` : ''}`,
           'info'
         )
       }
@@ -131,7 +190,11 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const openTrade = useCallback((instId: string) => {
     setSelectedInst(instId)
-    setPage('trade')
+    setPageState('trade')
+    const target = routeToPath('trade', instId)
+    if (window.location.pathname !== target) {
+      window.history.pushState(null, '', target)
+    }
   }, [])
 
   const toggleDemoMode = useCallback(() => {
@@ -139,12 +202,14 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const next = !prev
       setDemoHeader(next)
       notify(
-        next ? '已切换至模拟交易模式（100,000 USDT 仿真资金）' : '已切换回实盘交易账户',
+        next
+          ? t('已切换至模拟交易模式（100,000 USDT 仿真资金）', 'Switched to Demo Trading (100,000 USDT)')
+          : t('已切换回实盘交易账户', 'Switched back to Live Trading Account'),
         'info'
       )
       return next
     })
-  }, [notify])
+  }, [notify, t])
 
   const toggleFavorite = useCallback(
     async (instId: string) => {
@@ -174,7 +239,12 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         demoMode,
         toggleDemoMode,
         lang,
-        toggleLang: () => setLang((l) => (l === 'zh' ? 'en' : 'zh')),
+        toggleLang: () =>
+          setLang((l) => {
+            const next = l === 'zh' ? 'en' : 'zh'
+            localStorage.setItem('okx_cex_lang', next)
+            return next
+          }),
         darkMode,
         toggleDarkMode: () => setDarkMode((d) => !d),
         asiaColors,
@@ -198,7 +268,7 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               item.type === 'error'
                 ? 'bg-[#2a111f]/95 border-[#eb4b6d]/60 text-[#ff9bb0]'
                 : item.type === 'info'
-                ? 'bg-[#1a1a1a]/95 border-[#bcff2f]/50 text-[#e6ffb0]'
+                ? 'bg-[#1a1a1a]/95 border-white/30 text-white'
                 : 'bg-[#112418]/95 border-[#25a750]/60 text-[#9cf5b9]'
             }`}
           >

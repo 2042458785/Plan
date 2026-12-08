@@ -487,7 +487,7 @@ export const TradePage: React.FC = () => {
   const bidCount = bookMode === 'bids' ? 22 : bookMode === 'asks' ? 0 : 11
 
   return (
-    <div className="w-full min-h-[calc(100vh-52px)] bg-[var(--border-subtle)] flex flex-col gap-[1px] pb-16 lg:pb-0">
+    <div className="w-full max-w-full overflow-x-hidden min-h-[calc(100vh-52px)] bg-[var(--border-subtle)] flex flex-col gap-[1px] pb-16 lg:pb-0">
       {/* Edge-to-Edge Instrument Ticker Strip */}
       <div className="bg-[var(--bg-lv1)] px-3 py-2 flex flex-wrap items-center justify-between gap-4 relative">
         <div className="flex items-center gap-3">
@@ -509,7 +509,7 @@ export const TradePage: React.FC = () => {
             </button>
 
             {pickerOpen && (
-              <div className="absolute left-0 top-12 z-50 w-[360px] sm:w-[420px] okx-panel rounded-xl shadow-2xl p-3 border border-[var(--border-strong)]">
+              <div className="absolute left-0 top-12 z-50 w-[min(360px,calc(100vw-24px))] sm:w-[420px] okx-panel rounded-xl shadow-2xl p-3 border border-[var(--border-strong)]">
                 <div className="flex items-center gap-2 mb-2">
                   <div className="relative flex-1">
                     <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-2.5 top-2" />
@@ -638,9 +638,9 @@ export const TradePage: React.FC = () => {
       </div>
 
       {/* Main Seamless 1px Hairline Workstation Grid */}
-      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-[1px]">
+      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-[1px] min-w-0">
         {/* Left/Center (7 cols): Chart + Bottom Docked Orders/Positions */}
-        <div className="lg:col-span-7 xl:col-span-7 flex flex-col gap-[1px]">
+        <div className="min-w-0 lg:col-span-7 xl:col-span-7 flex flex-col gap-[1px]">
           <div className="bg-[var(--bg-lv0)] h-[430px] xl:h-[470px]">
             <KlineChart
               instId={instId}
@@ -974,7 +974,7 @@ export const TradePage: React.FC = () => {
         </div>
 
         {/* Middle Column (2 cols): Real Live L2 Order Book + Precision Aggregation + Trade Tape */}
-        <div className="lg:col-span-2 xl:col-span-2 bg-[var(--bg-lv1)] p-2.5 flex flex-col h-[730px]">
+        <div className="min-w-0 lg:col-span-2 xl:col-span-2 bg-[var(--bg-lv1)] p-2.5 flex flex-col h-[730px]">
           <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2 mb-2 text-xs">
             <div className="flex gap-3">
               <button onClick={() => setBookTab('book')} className={`font-bold ${bookTab === 'book' ? 'text-[var(--text-primary)]' : 'text-[var(--text-tertiary)]'}`}>
@@ -1125,7 +1125,7 @@ export const TradePage: React.FC = () => {
         </div>
 
         {/* Right Column (3 cols): OKX Pro Order Entry Panel */}
-        <div className="lg:col-span-3 xl:col-span-3 bg-[var(--bg-lv1)] p-3.5 flex flex-col justify-between">
+        <div className="min-w-0 lg:col-span-3 xl:col-span-3 bg-[var(--bg-lv1)] p-3.5 flex flex-col justify-between">
           <div className="space-y-3">
             {/* Margin Mode + Interactive Leverage Modal + PnL Calculator */}
             <div className="flex items-center justify-between gap-2">
