@@ -4,38 +4,42 @@
 
 :root {
   --bg-base: #000000;
-  --bg-lv0: #0d0d0d;
-  --bg-lv1: #121212;
-  --bg-lv2: #1a1a1a;
-  --bg-lv3: #242424;
-  --border-subtle: #222222;
-  --border-strong: #383838;
-  --text-primary: #ffffff;
-  --text-secondary: #b3b3b3;
-  --text-tertiary: #808080;
+  --bg-lv0: #0a0a0a;
+  --bg-lv1: #111111;
+  --bg-lv2: #181818;
+  --bg-lv3: #222222;
+  --border-subtle: #1f1f1f;
+  --border-strong: #2f2f2f;
+  --text-primary: #f5f5f5;
+  --text-secondary: #9a9a9a;
+  --text-tertiary: #666666;
   --brand-lime: #bcff2f;
-  --up-color: #25a750;
-  --down-color: #eb4b6d;
+  --btn-primary-bg: #ffffff;
+  --btn-primary-fg: #000000;
+  --up-color: #00b865;
+  --down-color: #f6465d;
 }
 
 html:not(.dark) {
-  --bg-base: #f5f5f5;
+  --bg-base: #f7f8fa;
   --bg-lv0: #fafafa;
   --bg-lv1: #ffffff;
-  --bg-lv2: #f7f7f7;
-  --bg-lv3: #efefef;
-  --border-subtle: #e6e6e6;
-  --border-strong: #d0d0d0;
-  --text-primary: #111111;
-  --text-secondary: #555555;
-  --text-tertiary: #888888;
-  --up-color: #31bd65;
-  --down-color: #dd1f16;
+  --bg-lv2: #f4f5f7;
+  --bg-lv3: #eaecf0;
+  --border-subtle: #e8eaed;
+  --border-strong: #d4d8dd;
+  --text-primary: #111418;
+  --text-secondary: #5c6370;
+  --text-tertiary: #8a92a0;
+  --btn-primary-bg: #111111;
+  --btn-primary-fg: #ffffff;
+  --up-color: #00a35a;
+  --down-color: #e0364c;
 }
 
 html.asia-colors {
-  --up-color: #eb4b6d;
-  --down-color: #25a750;
+  --up-color: #f6465d;
+  --down-color: #00b865;
 }
 
 body {
@@ -43,6 +47,7 @@ body {
   color: var(--text-primary);
   font-feature-settings: "tnum" on, "lnum" on;
   overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
 }
 
 .tabular-nums {
@@ -75,29 +80,62 @@ body {
   border: 1px solid var(--border-subtle);
 }
 
+.okx-btn-primary {
+  background-color: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+  font-weight: 700;
+  transition: opacity 0.15s ease, transform 0.1s ease;
+}
+
+.okx-btn-primary:hover {
+  opacity: 0.9;
+}
+
 .okx-input {
   background-color: var(--bg-lv2);
   border: 1px solid var(--border-strong);
   color: var(--text-primary);
+  transition: border-color 0.15s ease;
 }
 
 .okx-input:focus {
   outline: none;
-  border-color: var(--brand-lime);
+  border-color: var(--text-primary);
 }
 
-/* Custom ultra-thin OKX scrollbars */
+/* Custom sleek range slider (OKX style) */
+input[type='range'].okx-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  outline: none;
+}
+
+input[type='range'].okx-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2px solid #000000;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.4);
+  cursor: pointer;
+}
+
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 4px;
+  height: 4px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #2f2f2f;
+  background: #2c2c2c;
   border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #4a4a4a;
+  background: #484848;
 }

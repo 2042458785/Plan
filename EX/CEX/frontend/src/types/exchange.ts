@@ -184,6 +184,7 @@ export interface AccountOverview {
   adjEqUsd: number
   todayPnlUsd: number
   todayPnlPct: number
+  equityCurve?: number[]
   balances: Balance[]
 }
 
@@ -230,6 +231,33 @@ export interface ProofOfReserves {
   verified: boolean
 }
 
+export interface BotFill {
+  fillId: string
+  side: 'buy' | 'sell'
+  px: number
+  sz: number
+  profit: number
+  ts: number
+}
+
+export interface TWAPJob {
+  twapId: string
+  instId: string
+  side: 'buy' | 'sell'
+  posSide: string
+  tdMode: string
+  lever: number
+  totalSz: number
+  filledSz: number
+  slices: number
+  completedSlices: number
+  intervalSec: number
+  avgPx: number
+  state: 'running' | 'completed' | 'canceled'
+  cTime: number
+  uTime: number
+}
+
 export interface TradingBot {
   botId: string
   type: string
@@ -243,6 +271,8 @@ export interface TradingBot {
   upperPx: number
   gridCount: number
   gridMode: string
+  gridLevels?: number[]
+  fills?: BotFill[]
   entryPx: number
   currentPx: number
   realizedPnl: number
