@@ -148,6 +148,25 @@ export const AssetsPage: React.FC = () => {
     return true
   })
 
+  // Aggregate total equity by coin across all buckets for SVG Donut Chart
+  const coinSlices = React.useMemo(() => {
+    const map: Record<string, number> = {}
+    for (const b of overview?.balances || []) {
+      map[b.ccy] = (map[b.ccy] || 0) + b.eqUsd
+    }
+    const palette = ['#ffffff', '#00b865', '#f7931a', '#627eea', '#9945ff', '#38bdf8', '#f59e0b']
+    const sorted = Object.entries(map)
+      .filter(([, v]) => v > 0.01)
+      .sort((a, b) => b[1] - a[1])
+    const tot = sorted.reduce((acc, [, v]) => acc + v, 0) || 1
+    return sorted.slice(0, 6).map(([ccy, usd], idx) => ({
+      ccy,
+      usd,
+      pct: (usd / tot) * 100,
+      color: palette[idx % palette.length],
+    }))
+  }, [overview?.balances])
+
   const totalEq = overview?.totalEqUsd || 1
 
   return (
@@ -248,9 +267,34 @@ export const AssetsPage: React.FC = () => {
         ))}
       </div>
 
-      {/* Balances Table */}
+      {/* Balances Table + Interactive SVG Asset Allocation Donut Chart */}
       {(tab === 'overview' || tab === 'funding' || tab === 'trading' || tab === 'earn') && (
-        <div className="okx-panel rounded-2xl overflow-hidden">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {tab === 'overview' && coinSlices.length > 0 && (
+            <div className="lg:col-span-4 okx-panel rounded-2xl p-5 flex flex-col justify-between">
+              <h3 className="font-bold text-sm mb-3">{t('资产币种分布 (按实盘市价)', 'Asset Allocation by Coin')}</h3>
+              <div className="flex items-center justify-center py-2">
+                <AllocationDonutSVG slices={coinSlices} totalLabel={hideBalances ? '****' : fmtUSD(overview?.totalEqUsd)} />
+              </div>
+              <div className="space-y-2 mt-4 text-xs">
+                {coinSlices.map((sl) => (
+                  <div key={sl.ccy} className="flex items-center justify-between font-mono">
+                    <div className="flex items-center gap-2 font-sans">
+                      <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: sl.color }} />
+                      <CoinIcon ccy={sl.ccy} size={18} />
+                      <span className="font-bold">{sl.ccy}</span>
+                    </div>
+                    <div className="text-right">
+                      <span className="font-bold">{sl.pct.toFixed(1)}%</span>
+                      <span className="text-[var(--text-tertiary)] ml-2">{hideBalances ? '***' : fmtUSD(sl.usd)}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className={`${tab === 'overview' && coinSlices.length > 0 ? 'lg:col-span-8' : 'lg:col-span-12'} okx-panel rounded-2xl overflow-hidden`}>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
@@ -285,6 +329,7 @@ export const AssetsPage: React.FC = () => {
                 ))}
               </tbody>
             </table>
+          </div>
           </div>
         </div>
       )}
@@ -560,5 +605,44 @@ export const AssetsPage: React.FC = () => {
         </div>
       )}
     </div>
+  )
+}
+
+const AllocationDonutSVG: React.FC<{
+  slices: { ccy: string; pct: number; color: string }[]
+  totalLabel: string
+}> = ({ slices, totalLabel }) => {
+  const R = 62
+  const C = 2 * Math.PI * R
+  let offset = 0
+  return (
+    <svg width="176" height="176" viewBox="0 0 176 176">
+      <circle cx="88" cy="88" r={R} fill="none" stroke="#1f1f1f" strokeWidth="18" />
+      {slices.map((s) => {
+        const dash = (s.pct / 100) * C
+        const seg = (
+          <circle
+            key={s.ccy}
+            cx="88"
+            cy="88"
+            r={R}
+            fill="none"
+            stroke={s.color}
+            strokeWidth="18"
+            strokeDasharray={`${Math.max(0, dash - 2)} ${C}`}
+            strokeDashoffset={-offset}
+            transform="rotate(-90 88 88)"
+          />
+        )
+        offset += dash
+        return seg
+      })}
+      <text x="88" y="83" textAnchor="middle" fill="#888" fontSize="10">
+        Total Equity
+      </text>
+      <text x="88" y="101" textAnchor="middle" fill="#ffffff" fontSize="13" fontWeight="800" fontFamily="monospace">
+        {totalLabel}
+      </text>
+    </svg>
   )
 }

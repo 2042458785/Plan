@@ -102,6 +102,7 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     exchangeWS.connect()
     exchangeWS.subscribe('tickers', '*')
+    exchangeWS.subscribe('alerts', '*')
     const off = exchangeWS.onMessage((msg) => {
       if (msg.arg.channel === 'tickers' && msg.data?.instId) {
         setWsLive(true)
@@ -109,6 +110,11 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ...prev,
           [msg.data.instId]: msg.data,
         }))
+      } else if (msg.arg.channel === 'alerts' && msg.data?.instId) {
+        notify(
+          `🔔 价格预警触发：${msg.data.instId} 已达到 $${msg.data.targetPx} ${msg.data.note ? `(${msg.data.note})` : ''}`,
+          'info'
+        )
       }
     })
 

@@ -5,9 +5,11 @@ import {
   Bot,
   Coins,
   CreditCard,
+  ExternalLink,
   Eye,
   EyeOff,
   Flame,
+  Gauge,
   Layers,
   Newspaper,
   ShieldCheck,
@@ -15,10 +17,11 @@ import {
   TrendingUp,
   Users,
   Wallet,
+  Zap,
 } from 'lucide-react'
 import { useExchange } from '../context/ExchangeContext'
 import { apiGet, fmtCompact, fmtPrice, fmtUSD } from '../services/api'
-import { NewsItem, PageKey, Ticker } from '../types/exchange'
+import { FearGreedPoint, NewsItem, PageKey, Ticker } from '../types/exchange'
 import { Sparkline } from '../components/Sparkline'
 import { CoinIcon } from '../components/CoinIcon'
 
@@ -36,9 +39,11 @@ export const HomePage: React.FC = () => {
 
   const [boardTab, setBoardTab] = useState<'hot' | 'gainers' | 'losers' | 'swap'>('hot')
   const [news, setNews] = useState<NewsItem[]>([])
+  const [fearGreed, setFearGreed] = useState<FearGreedPoint[]>([])
 
   useEffect(() => {
     apiGet<NewsItem[]>('/api/v5/public/news').then(setNews).catch(() => {})
+    apiGet<FearGreedPoint[]>('/api/v5/public/fear-greed').then(setFearGreed).catch(() => {})
   }, [])
 
   const spotList = tickerList.filter((tk) => tk.instType === 'SPOT')
@@ -59,6 +64,7 @@ export const HomePage: React.FC = () => {
     { key: 'bots', title: t('策略机器人', 'Trading Bots'), sub: t('网格 · 马丁格尔 · 套利', 'Grid · DCA · Arb'), icon: <Bot className="w-5 h-5" /> },
     { key: 'copy', title: t('明星跟单', 'Copy Trading'), sub: t('一键镜像带单持仓', 'Mirror Top Traders'), icon: <Users className="w-5 h-5" /> },
     { key: 'options', title: t('欧式期权', 'Options'), sub: t('真实 IV 与到期收益图', 'Live IV & Payoff'), icon: <Layers className="w-5 h-5" /> },
+    { key: 'events', title: t('事件合约', 'Event Contracts'), sub: t('30s~1H 实盘涨跌预测', '1.80x Live Binary'), icon: <Zap className="w-5 h-5 text-[#bcff2f]" /> },
     { key: 'earn', title: t('金融赚币', 'Earn & Loans'), sub: t('活期 · 质押 · 借币', 'Earn · Dual · Loans'), icon: <Coins className="w-5 h-5" /> },
     { key: 'assets', title: t('储备金证明', 'Proof of Reserves'), sub: t('SHA-256 默克尔验真', 'Merkle Verified'), icon: <ShieldCheck className="w-5 h-5" /> },
   ]
@@ -329,6 +335,40 @@ export const HomePage: React.FC = () => {
           </div>
 
           <div className="lg:col-span-4 space-y-5">
+            {/* Real Live Crypto Fear & Greed Index Gauge */}
+            {fearGreed.length > 0 && (
+              <div className="okx-panel rounded-2xl p-5">
+                <div className="flex items-center justify-between mb-2">
+                  <h3 className="font-bold text-sm flex items-center gap-1.5">
+                    <Gauge className="w-4 h-4 text-[var(--text-secondary)]" />
+                    {t('全球加密恐慌与贪婪指数', 'Crypto Fear & Greed Index')}
+                  </h3>
+                  <span className="text-[10px] text-[var(--text-tertiary)] font-mono">Live · Alternative.me</span>
+                </div>
+                <div className="flex items-center justify-between gap-4">
+                  <FearGreedGauge value={fearGreed[0].value} label={fearGreed[0].classification} />
+                  <div className="flex-1 space-y-1 text-xs">
+                    <div className="flex justify-between">
+                      <span className="text-[var(--text-tertiary)]">{t('今日', 'Today')}</span>
+                      <b className="font-mono">{fearGreed[0].value} ({fearGreed[0].classification})</b>
+                    </div>
+                    {fearGreed[1] && (
+                      <div className="flex justify-between">
+                        <span className="text-[var(--text-tertiary)]">{t('昨日', 'Yesterday')}</span>
+                        <span className="font-mono text-[var(--text-secondary)]">{fearGreed[1].value}</span>
+                      </div>
+                    )}
+                    {fearGreed[6] && (
+                      <div className="flex justify-between">
+                        <span className="text-[var(--text-tertiary)]">{t('7 日前', '7d Ago')}</span>
+                        <span className="font-mono text-[var(--text-secondary)]">{fearGreed[6].value}</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="okx-panel rounded-2xl p-5">
               <h3 className="font-bold text-sm mb-3">{t('实时板块热力图', 'Live Sector Heatmap')}</h3>
               <div className="grid grid-cols-2 gap-2">
@@ -378,7 +418,16 @@ export const HomePage: React.FC = () => {
                         <span key={c} className="text-[10px] text-[var(--text-tertiary)]">#{c}</span>
                       ))}
                     </div>
-                    <div className="text-xs font-semibold leading-snug">{n.title}</div>
+                    <div className="text-xs font-semibold leading-snug">
+                      {n.url ? (
+                        <a href={n.url} target="_blank" rel="noreferrer" className="hover:underline inline-flex items-start gap-1">
+                          <span>{n.title}</span>
+                          <ExternalLink className="w-3 h-3 shrink-0 mt-0.5 opacity-60" />
+                        </a>
+                      ) : (
+                        n.title
+                      )}
+                    </div>
                     <div className="text-[11px] text-[var(--text-tertiary)] mt-1 line-clamp-2">{n.summary}</div>
                   </div>
                 ))}
@@ -388,5 +437,34 @@ export const HomePage: React.FC = () => {
         </div>
       </div>
     </div>
+  )
+}
+
+const FearGreedGauge: React.FC<{ value: number; label: string }> = ({ value, label }) => {
+  const clamped = Math.max(0, Math.min(100, value))
+  const angle = -90 + (clamped / 100) * 180
+  const color = clamped <= 25 ? '#f6465d' : clamped <= 45 ? '#f59e0b' : clamped <= 55 ? '#a3a3a3' : '#00b865'
+  return (
+    <svg width="112" height="68" viewBox="0 0 120 72" className="shrink-0">
+      <path d="M 12 60 A 48 48 0 0 1 108 60" fill="none" stroke="#242424" strokeWidth="9" strokeLinecap="round" />
+      <path
+        d="M 12 60 A 48 48 0 0 1 108 60"
+        fill="none"
+        stroke={color}
+        strokeWidth="9"
+        strokeLinecap="round"
+        strokeDasharray={`${(clamped / 100) * 151} 151`}
+      />
+      <g transform={`translate(60, 60) rotate(${angle})`}>
+        <line x1="0" y1="0" x2="0" y2="-36" stroke="#ffffff" strokeWidth="2" strokeLinecap="round" />
+        <circle cx="0" cy="0" r="3.5" fill="#ffffff" />
+      </g>
+      <text x="60" y="52" textAnchor="middle" fill={color} fontSize="15" fontWeight="900" fontFamily="monospace">
+        {clamped}
+      </text>
+      <text x="60" y="69" textAnchor="middle" fill="#888" fontSize="8">
+        {label}
+      </text>
+    </svg>
   )
 }

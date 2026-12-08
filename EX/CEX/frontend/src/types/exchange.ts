@@ -4,6 +4,7 @@ export type PageKey =
   | 'markets'
   | 'trade'
   | 'options'
+  | 'events'
   | 'convert'
   | 'bots'
   | 'copy'
@@ -478,10 +479,65 @@ export interface NewsItem {
   category: string
   title: string
   summary: string
+  url?: string
   sentiment: 'bullish' | 'bearish' | 'neutral'
   coins: string[]
   source: string
   ts: number
+}
+
+export interface FundingHistoryPoint {
+  instId: string
+  fundingRate: number
+  realizedRate: number
+  ts: number
+}
+
+export interface LongShortPoint {
+  ts: number
+  ratio: number
+}
+
+export interface FearGreedPoint {
+  value: number
+  classification: string
+  ts: number
+}
+
+export interface EventContract {
+  contractId: string
+  instId: string
+  direction: 'up' | 'down'
+  durationSec: number
+  stake: number
+  payoutRate: number
+  entryPx: number
+  settlePx?: number
+  payout: number
+  state: 'active' | 'won' | 'lost' | 'tie'
+  cTime: number
+  expTime: number
+}
+
+export interface PriceAlert {
+  alertId: string
+  instId: string
+  targetPx: number
+  direction: 'gte' | 'lte'
+  note?: string
+  triggered: boolean
+  triggeredAt?: number
+  cTime: number
+}
+
+export interface MarginBorrowRecord {
+  loanId: string
+  ccy: string
+  principal: number
+  interest: number
+  hourlyRate: number
+  state: 'active' | 'repaid'
+  cTime: number
 }
 
 export interface VIPTier {

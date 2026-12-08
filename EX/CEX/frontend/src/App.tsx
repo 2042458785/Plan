@@ -5,6 +5,7 @@ import { HomePage } from './pages/HomePage'
 import { MarketsPage } from './pages/MarketsPage'
 import { TradePage } from './pages/TradePage'
 import { OptionsPage } from './pages/OptionsPage'
+import { EventsPage } from './pages/EventsPage'
 import { ConvertPage } from './pages/ConvertPage'
 import { BotsPage } from './pages/BotsPage'
 import { CopyTradingPage } from './pages/CopyTradingPage'
@@ -24,6 +25,7 @@ const RouterView: React.FC = () => {
         {page === 'markets' && <MarketsPage />}
         {page === 'trade' && <TradePage />}
         {page === 'options' && <OptionsPage />}
+        {page === 'events' && <EventsPage />}
         {page === 'convert' && <ConvertPage />}
         {page === 'bots' && <BotsPage />}
         {page === 'copy' && <CopyTradingPage />}

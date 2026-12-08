@@ -20,6 +20,7 @@ import {
   Users,
   Wallet,
   X,
+  Zap,
 } from 'lucide-react'
 import { useExchange } from '../context/ExchangeContext'
 import { apiGet, apiPost, fmtPrice, fmtUSD } from '../services/api'
@@ -195,6 +196,12 @@ export const Navbar: React.FC = () => {
                         title={t('欧式期权 T 型报价', 'Options Chain')}
                         desc={t('真实 IV 微笑 · Greeks · 到期收益图', 'Live IV, Greeks & payoff curve')}
                         onClick={() => go('options')}
+                      />
+                      <DropdownItem
+                        icon={<Zap className="w-4 h-4" />}
+                        title={t('事件合约 (涨跌预测)', 'Event Contracts')}
+                        desc={t('30秒~1小时实盘自动结算 · 1.80x', 'Binary Up/Down live settlement')}
+                        onClick={() => go('events')}
                       />
                       <DropdownItem
                         icon={<ArrowLeftRight className="w-4 h-4" />}

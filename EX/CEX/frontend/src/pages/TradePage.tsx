@@ -1,19 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   ArrowLeftRight,
+  Bell,
   Calculator,
   ChevronDown,
   Search,
+  Share2,
   ShieldCheck,
   Star,
   Trash2,
   X,
 } from 'lucide-react'
 import { useExchange } from '../context/ExchangeContext'
-import { apiGet, apiPost, exchangeWS, fmtCompact, fmtPrice, fmtUSD } from '../services/api'
-import { Order, OrderBookSnapshot, Position, TradeItem, TWAPJob } from '../types/exchange'
+import { apiDelete, apiGet, apiPost, exchangeWS, fmtCompact, fmtPrice, fmtUSD } from '../services/api'
+import { MarginBorrowRecord, Order, OrderBookSnapshot, Position, PriceAlert, TradeItem, TWAPJob } from '../types/exchange'
 import { KlineChart } from '../components/KlineChart'
 import { CoinIcon } from '../components/CoinIcon'
+import { QRCodeSVG } from '../components/QRCodeSVG'
 
 export const TradePage: React.FC = () => {
   const {
@@ -85,6 +88,100 @@ export const TradePage: React.FC = () => {
   const [tpslPos, setTpslPos] = useState<Position | null>(null)
   const [modalTp, setModalTp] = useState('')
   const [modalSl, setModalSl] = useState('')
+
+  // v3.0: Price Alerts, Spot Margin Borrow/Repay, Limit Close, and OKX PnL Share Poster
+  const [alerts, setAlerts] = useState<PriceAlert[]>([])
+  const [alertModalOpen, setAlertModalOpen] = useState(false)
+  const [alertPx, setAlertPx] = useState('')
+  const [alertNote, setAlertNote] = useState('')
+
+  const [marginModalOpen, setMarginModalOpen] = useState(false)
+  const [marginLoans, setMarginLoans] = useState<MarginBorrowRecord[]>([])
+  const [marginCcy, setMarginCcy] = useState('USDT')
+  const [marginAmt, setMarginAmt] = useState('2000')
+
+  const [sharePos, setSharePos] = useState<Position | null>(null)
+  const [limitClosePos, setLimitClosePos] = useState<Position | null>(null)
+  const [limitClosePx, setLimitClosePx] = useState('')
+
+  const loadAlertsAndMargin = useCallback(async () => {
+    try {
+      const [al, ml] = await Promise.all([
+        apiGet<PriceAlert[]>('/api/v5/alerts'),
+        apiGet<MarginBorrowRecord[]>('/api/v5/margin/liabilities'),
+      ])
+      setAlerts(al)
+      setMarginLoans(ml)
+    } catch {}
+  }, [])
+
+  useEffect(() => {
+    loadAlertsAndMargin()
+  }, [loadAlertsAndMargin])
+
+  const createAlert = async () => {
+    try {
+      await apiPost('/api/v5/alerts', {
+        instId,
+        targetPx: parseFloat(alertPx) || ticker?.last || 0,
+        note: alertNote,
+      })
+      notify(t(`价格预警已创建：${instId} @ $${alertPx}`, `Price alert set for ${instId}`))
+      setAlertNote('')
+      await loadAlertsAndMargin()
+    } catch (e: any) {
+      notify(e.message, 'error')
+    }
+  }
+
+  const removeAlert = async (alertId: string) => {
+    await apiDelete(`/api/v5/alerts?alertId=${alertId}`).catch(() => {})
+    await loadAlertsAndMargin()
+  }
+
+  const borrowMargin = async () => {
+    try {
+      await apiPost('/api/v5/margin/borrow', { ccy: marginCcy, amt: parseFloat(marginAmt) || 0 })
+      notify(t(`杠杆借币成功：+${marginAmt} ${marginCcy} 已入账交易账户`, `Borrowed ${marginAmt} ${marginCcy}`))
+      await Promise.all([loadAlertsAndMargin(), refreshAccount()])
+    } catch (e: any) {
+      notify(e.message, 'error')
+    }
+  }
+
+  const repayMargin = async (loanId: string) => {
+    try {
+      await apiPost('/api/v5/margin/repay', { loanId })
+      notify(t('杠杆负债已还清', 'Margin liability repaid'))
+      await Promise.all([loadAlertsAndMargin(), refreshAccount()])
+    } catch (e: any) {
+      notify(e.message, 'error')
+    }
+  }
+
+  const submitLimitClose = async () => {
+    if (!limitClosePos) return
+    const px = parseFloat(limitClosePx)
+    if (!px || px <= 0) return
+    try {
+      await apiPost('/api/v5/trade/order', {
+        instId: limitClosePos.instId,
+        side: limitClosePos.posSide === 'long' ? 'sell' : 'buy',
+        posSide: limitClosePos.posSide,
+        tdMode: limitClosePos.mgnMode,
+        ordType: 'limit',
+        px,
+        sz: limitClosePos.pos,
+        lever: limitClosePos.lever,
+        reduceOnly: true,
+      })
+      notify(t(`限价平仓挂单已提交：${limitClosePos.instId} @ $${px}`, `Limit close placed @ $${px}`))
+      setLimitClosePos(null)
+      await Promise.all([loadUserTradeData(), refreshAccount()])
+    } catch (e: any) {
+      notify(e.message, 'error')
+    }
+  }
 
   const baseTick = Math.pow(10, -priceDec)
   const precisionVal = baseTick * precMult
@@ -475,6 +572,20 @@ export const TradePage: React.FC = () => {
             <Star className={`w-4 h-4 ${user?.favorites?.includes(instId) ? 'fill-amber-400 text-amber-400' : ''}`} />
           </button>
 
+          <button
+            onClick={() => {
+              setAlertPx(ticker?.last ? (ticker.last * 1.01).toFixed(priceDec) : '')
+              setAlertModalOpen(true)
+            }}
+            className="text-[var(--text-tertiary)] hover:text-white relative"
+            title={t('设置实盘价格预警', 'Set Live Price Alert')}
+          >
+            <Bell className="w-4 h-4" />
+            {alerts.filter((a) => !a.triggered && a.instId === instId).length > 0 && (
+              <span className="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-[#bcff2f]" />
+            )}
+          </button>
+
           <div className="pl-2 border-l border-[var(--border-subtle)]">
             <div className={`text-lg font-black font-mono tabular-nums leading-tight ${up ? 'text-up' : 'text-down'}`}>
               {fmtPrice(ticker?.last, priceDec)}
@@ -654,6 +765,23 @@ export const TradePage: React.FC = () => {
                                   className="px-2 py-1 rounded bg-[var(--bg-lv3)] hover:bg-white/15 text-[11px]"
                                 >
                                   50%
+                                </button>
+                                <button
+                                  onClick={() => {
+                                    setLimitClosePos(p)
+                                    setLimitClosePx((p.markPx * (p.posSide === 'long' ? 1.01 : 0.99)).toFixed(priceDec))
+                                  }}
+                                  className="px-2 py-1 rounded bg-[var(--bg-lv3)] hover:bg-white/15 text-[11px]"
+                                  title={t('限价平仓', 'Limit Close')}
+                                >
+                                  {t('限平', 'Lmt')}
+                                </button>
+                                <button
+                                  onClick={() => setSharePos(p)}
+                                  className="px-2 py-1 rounded bg-[var(--bg-lv3)] hover:bg-white/15 text-[11px]"
+                                  title={t('生成 OKX 晒单海报', 'Share PnL Poster')}
+                                >
+                                  <Share2 className="w-3 h-3" />
                                 </button>
                                 <button
                                   onClick={() => handleClosePosition(p, 1)}
@@ -1019,8 +1147,16 @@ export const TradePage: React.FC = () => {
                   </button>
                 </div>
               ) : (
-                <div className="flex-1 py-1.5 px-2.5 rounded-lg bg-[var(--bg-lv2)] text-xs font-semibold text-[var(--text-secondary)]">
-                  {t('统一账户 · 现货', 'Unified Spot')}
+                <div className="flex items-center gap-1.5 flex-1">
+                  <div className="flex-1 py-1.5 px-2.5 rounded-lg bg-[var(--bg-lv2)] text-xs font-semibold text-[var(--text-secondary)]">
+                    {t('统一账户 · 现货', 'Unified Spot')}
+                  </div>
+                  <button
+                    onClick={() => setMarginModalOpen(true)}
+                    className="py-1.5 px-2.5 rounded-lg bg-[var(--bg-lv2)] hover:bg-[var(--bg-lv3)] border border-[var(--border-subtle)] text-xs font-bold text-[#bcff2f]"
+                  >
+                    {t('5x 借还', '5x Margin')}
+                  </button>
                 </div>
               )}
 
@@ -1376,6 +1512,163 @@ export const TradePage: React.FC = () => {
             <button onClick={savePositionTPSL} className="w-full py-2.5 rounded-full okx-btn-primary text-xs">
               {t('确认并绘制到 K 线图', 'Confirm & Plot on Chart')}
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Price Alert Modal */}
+      {alertModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setAlertModalOpen(false)}>
+          <div className="okx-panel rounded-2xl p-6 w-full max-w-md space-y-4 border border-[var(--border-strong)] text-xs" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-base flex items-center gap-2"><Bell className="w-4 h-4 text-[#bcff2f]" /> {t('实时价格预警', 'Live Price Alerts')} · {instId}</h3>
+              <button onClick={() => setAlertModalOpen(false)}><X className="w-4 h-4" /></button>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="text-[var(--text-tertiary)] block mb-1">{t('目标价格 (USDT)', 'Target Price')}</label>
+                <input value={alertPx} onChange={(e) => setAlertPx(e.target.value)} className="okx-input w-full px-3 py-2 rounded-lg font-mono" />
+              </div>
+              <div>
+                <label className="text-[var(--text-tertiary)] block mb-1">{t('备注 (可选)', 'Note')}</label>
+                <input value={alertNote} onChange={(e) => setAlertNote(e.target.value)} placeholder="突破提醒" className="okx-input w-full px-3 py-2 rounded-lg" />
+              </div>
+            </div>
+            <button onClick={createAlert} className="w-full py-2.5 rounded-full okx-btn-primary text-xs">
+              {t('添加实盘预警 (WebSocket 实时推送)', 'Create Live Alert')}
+            </button>
+            <div className="space-y-1.5 max-h-44 overflow-y-auto">
+              {alerts.map((a) => (
+                <div key={a.alertId} className="okx-card rounded-lg px-3 py-2 flex items-center justify-between font-mono">
+                  <div>
+                    <b className="font-sans">{a.instId}</b> {a.direction === 'gte' ? '≥' : '≤'} <b>${a.targetPx}</b>
+                    {a.triggered && <span className="ml-2 text-up font-sans font-bold">已触发</span>}
+                  </div>
+                  <button onClick={() => removeAlert(a.alertId)} className="text-[var(--text-tertiary)] hover:text-down">
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Spot 5x Margin Borrow / Repay Modal */}
+      {marginModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setMarginModalOpen(false)}>
+          <div className="okx-panel rounded-2xl p-6 w-full max-w-md space-y-4 border border-[var(--border-strong)] text-xs" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-base">{t('现货杠杆 5x 借币 / 还币', 'Spot Margin Borrow & Repay')}</h3>
+              <button onClick={() => setMarginModalOpen(false)}><X className="w-4 h-4" /></button>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="text-[var(--text-tertiary)] block mb-1">{t('借入币种', 'Asset')}</label>
+                <select value={marginCcy} onChange={(e) => setMarginCcy(e.target.value)} className="okx-input w-full px-3 py-2 rounded-lg font-bold">
+                  {['USDT', 'BTC', 'ETH', 'SOL'].map((c) => <option key={c} value={c} className="bg-[#111]">{c}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="text-[var(--text-tertiary)] block mb-1">{t('借入数量', 'Amount')}</label>
+                <input value={marginAmt} onChange={(e) => setMarginAmt(e.target.value)} className="okx-input w-full px-3 py-2 rounded-lg font-mono" />
+              </div>
+            </div>
+            <button onClick={borrowMargin} className="w-full py-2.5 rounded-full okx-btn-primary text-xs">
+              {t('瞬时借币至交易账户 (年化 ~10.5%)', 'Borrow Instantly')}
+            </button>
+            <div className="space-y-1.5 max-h-44 overflow-y-auto">
+              {marginLoans.map((ln) => (
+                <div key={ln.loanId} className="okx-card rounded-lg px-3 py-2 flex items-center justify-between font-mono">
+                  <div>
+                    <b>{ln.principal} {ln.ccy}</b> <span className="text-[var(--text-tertiary)]">({ln.state})</span>
+                  </div>
+                  {ln.state === 'active' && (
+                    <button onClick={() => repayMargin(ln.loanId)} className="px-2.5 py-1 rounded bg-white text-black font-sans font-bold text-[11px]">
+                      {t('一键还币', 'Repay')}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Limit Close Position Modal */}
+      {limitClosePos && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setLimitClosePos(null)}>
+          <div className="okx-panel rounded-2xl p-5 w-full max-w-sm space-y-4 border border-[var(--border-strong)] text-xs" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-sm">{t('限价平仓', 'Limit Close Position')} · {limitClosePos.instId}</h3>
+              <button onClick={() => setLimitClosePos(null)}><X className="w-4 h-4" /></button>
+            </div>
+            <div>
+              <label className="text-[var(--text-tertiary)] block mb-1">{t('平仓限价 (USDT)', 'Limit Close Price')}</label>
+              <input value={limitClosePx} onChange={(e) => setLimitClosePx(e.target.value)} className="okx-input w-full px-3 py-2 rounded-lg font-mono text-sm" />
+              <div className="text-[11px] text-[var(--text-tertiary)] mt-1">
+                {t('委托数量', 'Close Size')}: {limitClosePos.pos.toFixed(4)} ({t('只减仓挂单，将绘制到 K 线图', 'Reduce-only limit order')})
+              </div>
+            </div>
+            <button onClick={submitLimitClose} className="w-full py-2.5 rounded-full okx-btn-primary text-xs">
+              {t('提交限价平仓单', 'Place Limit Close Order')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Iconic OKX PnL Share Poster Card Modal (晒单海报) */}
+      {sharePos && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setSharePos(null)}>
+          <div className="w-full max-w-sm rounded-3xl overflow-hidden border border-[#2f2f2f] bg-gradient-to-b from-[#0f0f0f] via-[#090909] to-black shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <div className="p-6 space-y-5 relative">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <div className="grid grid-cols-3 gap-[2px] w-5 h-5">
+                    <span className="bg-white rounded-[1px]" /><span /><span className="bg-white rounded-[1px]" />
+                    <span /><span className="bg-[#bcff2f] rounded-[1px]" /><span />
+                    <span className="bg-white rounded-[1px]" /><span /><span className="bg-white rounded-[1px]" />
+                  </div>
+                  <span className="font-black text-lg tracking-tight">OKX</span>
+                </div>
+                <button onClick={() => setSharePos(null)} className="text-[var(--text-tertiary)] hover:text-white"><X className="w-4 h-4" /></button>
+              </div>
+
+              <div>
+                <div className="flex items-center gap-2 text-xs">
+                  <span className={`px-2 py-0.5 rounded font-bold ${sharePos.posSide === 'long' ? 'bg-up/20 text-up' : 'bg-down/20 text-down'}`}>
+                    {sharePos.posSide === 'long' ? t('做多', 'LONG') : t('做空', 'SHORT')} {sharePos.lever}x
+                  </span>
+                  <span className="font-bold text-white">{sharePos.instId}</span>
+                </div>
+                <div className={`text-5xl font-black font-mono tabular-nums mt-3 tracking-tight ${sharePos.upl >= 0 ? 'text-up' : 'text-down'}`}>
+                  {sharePos.uplRatio >= 0 ? '+' : ''}{sharePos.uplRatio.toFixed(2)}%
+                </div>
+                <div className={`text-sm font-mono font-bold mt-1 ${sharePos.upl >= 0 ? 'text-up' : 'text-down'}`}>
+                  {sharePos.upl >= 0 ? '+' : ''}{fmtUSD(sharePos.upl)}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 pt-3 border-t border-white/10 text-xs font-mono">
+                <div>
+                  <div className="text-[10px] text-[var(--text-tertiary)] font-sans">{t('开仓均价', 'Entry Price')}</div>
+                  <div className="font-bold text-sm mt-0.5">${fmtPrice(sharePos.avgPx, priceDec)}</div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-[var(--text-tertiary)] font-sans">{t('最新标记价', 'Mark Price')}</div>
+                  <div className="font-bold text-sm mt-0.5">${fmtPrice(sharePos.markPx, priceDec)}</div>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between pt-4 border-t border-white/10">
+                <div className="text-xs">
+                  <div className="text-[var(--text-tertiary)]">{t('邀请码', 'Referral Code')}</div>
+                  <div className="font-mono font-black text-base text-[#bcff2f]">{user?.referralCode || 'OKX888PRO'}</div>
+                  <div className="text-[10px] text-[var(--text-tertiary)] mt-0.5">{t('扫码享 20% 永久手续费返佣', 'Scan for 20% fee rebate')}</div>
+                </div>
+                <QRCodeSVG value={`https://okx-cex.io/join/${user?.referralCode || 'OKX888PRO'}`} size={68} />
+              </div>
+            </div>
           </div>
         </div>
       )}
