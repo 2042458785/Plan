@@ -606,16 +606,15 @@ func (f *OKXFeed) FetchRealOptionChain(underlying string, spotPx float64) ([]dom
 }
 
 func (f *OKXFeed) periodicMetaLoop() {
-	tk := time.NewTicker(25 * time.Second)
-	defer tk.Stop()
+	metaTick := time.NewTicker(25 * time.Second)
+	bookTick := time.NewTicker(4 * time.Second)
+	defer metaTick.Stop()
+	defer bookTick.Stop()
 	for {
 		select {
 		case <-f.stopCh:
 			return
-		case <-tk.C:
-			f.syncMarkAndOI()
-			f.syncFundingRates()
-			// Periodically refresh full 25-level book for watched instruments
+		case <-bookTick.C:
 			f.mu.RLock()
 			watched := make([]string, 0, len(f.activeSubs))
 			for id := range f.activeSubs {
@@ -623,8 +622,11 @@ func (f *OKXFeed) periodicMetaLoop() {
 			}
 			f.mu.RUnlock()
 			for _, id := range watched {
-				f.fetchBookREST(id)
+				go f.fetchBookREST(id)
 			}
+		case <-metaTick.C:
+			f.syncMarkAndOI()
+			f.syncFundingRates()
 		}
 	}
 }
