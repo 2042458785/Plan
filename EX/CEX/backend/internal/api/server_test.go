@@ -148,4 +148,58 @@ func TestEndToEndExchangeWorkflows(t *testing.T) {
 	doReq(t, h, "POST", "/api/v5/user/apikeys", map[string]any{
 		"label": "MyQuantBot", "passphrase": "secret123", "permissions": []string{"read", "trade"},
 	})
+
+	// 10. Event Contracts, Price Alerts, Spot Margin Borrow/Repay & Big Data
+	doReq(t, h, "POST", "/api/v5/events/create", map[string]any{
+		"instId": "BTC-USDT", "direction": "up", "durationSec": 60, "stake": 50,
+	})
+	doReq(t, h, "GET", "/api/v5/events/list", nil)
+	doReq(t, h, "POST", "/api/v5/alerts", map[string]any{
+		"instId": "BTC-USDT", "targetPx": 100000, "note": "BTC breakout",
+	})
+	doReq(t, h, "GET", "/api/v5/alerts", nil)
+	mbResp := doReq(t, h, "POST", "/api/v5/margin/borrow", map[string]any{"ccy": "USDT", "amt": 1000})
+	mbID := mbResp["data"].(map[string]any)["loanId"].(string)
+	doReq(t, h, "POST", "/api/v5/margin/repay", map[string]any{"loanId": mbID})
+	doReq(t, h, "GET", "/api/v5/public/fear-greed", nil)
+	doReq(t, h, "GET", "/api/v5/public/funding-history?instId=BTC-USDT-SWAP", nil)
+	doReq(t, h, "GET", "/api/v5/public/long-short-ratio?ccy=BTC", nil)
+}
+
+func TestFullDomainDiskPersistenceAcrossRestart(t *testing.T) {
+	t.Setenv("CEX_OFFLINE", "1")
+	stateFile := t.TempDir() + "/cex_state.json"
+
+	// Boot #1: open a position, create a bot, create an event contract & API key, then Stop()
+	s1 := NewServerWithStore("", stateFile)
+	h1 := s1.Handler()
+	doReq(t, h1, "POST", "/api/v5/trade/order", map[string]any{
+		"instId": "BTC-USDT-SWAP", "side": "buy", "posSide": "long", "tdMode": "cross", "ordType": "market", "sz": 0.05, "lever": 10,
+	})
+	doReq(t, h1, "POST", "/api/v5/bots/create", map[string]any{
+		"type": "spot_grid", "name": "Persist Grid", "instId": "BTC-USDT", "investment": 300, "lowerPx": 80000, "upperPx": 110000, "gridCount": 15,
+	})
+	doReq(t, h1, "POST", "/api/v5/events/create", map[string]any{
+		"instId": "BTC-USDT", "direction": "up", "durationSec": 300, "stake": 25,
+	})
+	doReq(t, h1, "POST", "/api/v5/user/apikeys", map[string]any{
+		"label": "PersistKey", "passphrase": "pass1234", "permissions": []string{"read", "trade"},
+	})
+	s1.Stop()
+
+	// Boot #2: verify ALL domain state restored from disk!
+	s2 := NewServerWithStore("", stateFile)
+	h2 := s2.Handler()
+	if len(doReq(t, h2, "GET", "/api/v5/account/positions", nil)["data"].([]any)) != 1 {
+		t.Fatalf("expected persisted derivative position after restart")
+	}
+	if len(doReq(t, h2, "GET", "/api/v5/bots/list", nil)["data"].([]any)) != 1 {
+		t.Fatalf("expected persisted trading bot after restart")
+	}
+	if len(doReq(t, h2, "GET", "/api/v5/events/list", nil)["data"].([]any)) != 1 {
+		t.Fatalf("expected persisted event contract after restart")
+	}
+	if len(doReq(t, h2, "GET", "/api/v5/user/apikeys", nil)["data"].([]any)) != 1 {
+		t.Fatalf("expected persisted API key after restart")
+	}
 }

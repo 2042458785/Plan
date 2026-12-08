@@ -375,6 +375,26 @@ func (m *Manager) Marketplace() []domain.TradingBot {
 	return out
 }
 
+func (m *Manager) ExportState() []domain.TradingBot {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]domain.TradingBot, 0, len(m.bots))
+	for _, b := range m.bots {
+		out = append(out, *b)
+	}
+	return out
+}
+
+func (m *Manager) ImportState(list []domain.TradingBot) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, b := range list {
+		cp := b
+		m.bots[b.BotID] = &cp
+		m.lastGridIdx[b.BotID] = gridIndex(b.CurrentPrice, b.LowerPrice, b.UpperPrice, b.GridCount)
+	}
+}
+
 func maxInt(a, b int) int {
 	if a > b {
 		return a

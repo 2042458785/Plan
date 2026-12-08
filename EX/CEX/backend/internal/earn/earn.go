@@ -309,3 +309,37 @@ func (m *Manager) Loans(userID string, isDemo bool) []domain.LoanPosition {
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
 	return out
 }
+
+type PersistedEarn struct {
+	Subs  []domain.EarnSubscription `json:"subs"`
+	Loans []domain.LoanPosition     `json:"loans"`
+}
+
+func (m *Manager) ExportState() PersistedEarn {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := PersistedEarn{
+		Subs:  make([]domain.EarnSubscription, 0, len(m.subs)),
+		Loans: make([]domain.LoanPosition, 0, len(m.loans)),
+	}
+	for _, s := range m.subs {
+		out.Subs = append(out.Subs, *s)
+	}
+	for _, l := range m.loans {
+		out.Loans = append(out.Loans, *l)
+	}
+	return out
+}
+
+func (m *Manager) ImportState(st PersistedEarn) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range st.Subs {
+		cp := s
+		m.subs[s.SubID] = &cp
+	}
+	for _, l := range st.Loans {
+		cp := l
+		m.loans[l.LoanID] = &cp
+	}
+}

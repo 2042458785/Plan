@@ -444,3 +444,69 @@ func (m *Manager) NewsFeed() []domain.NewsItem {
 	copy(out, m.news)
 	return out
 }
+
+type PersistedAPIKey struct {
+	Key        domain.APIKey `json:"key"`
+	Passphrase string        `json:"passphrase"`
+	Secret     string        `json:"secret"`
+}
+
+type PersistedUser struct {
+	User         domain.User `json:"user"`
+	PasswordHash string      `json:"passwordHash"`
+}
+
+type PersistedAuth struct {
+	Users       []PersistedUser               `json:"users"`
+	APIKeys     []PersistedAPIKey             `json:"apiKeys"`
+	SubAccounts map[string][]domain.SubAccount `json:"subAccounts"`
+}
+
+func (m *Manager) ExportState() PersistedAuth {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := PersistedAuth{
+		Users:       make([]PersistedUser, 0, len(m.usersByID)),
+		APIKeys:     make([]PersistedAPIKey, 0, len(m.apiKeys)),
+		SubAccounts: make(map[string][]domain.SubAccount, len(m.subAccounts)),
+	}
+	for _, u := range m.usersByID {
+		out.Users = append(out.Users, PersistedUser{User: *u, PasswordHash: u.PasswordHash})
+	}
+	for ak, k := range m.apiKeys {
+		out.APIKeys = append(out.APIKeys, PersistedAPIKey{Key: *k, Passphrase: k.Passphrase, Secret: m.apiSecrets[ak]})
+	}
+	for uid, subs := range m.subAccounts {
+		cp := make([]domain.SubAccount, len(subs))
+		for i, s := range subs {
+			cp[i] = *s
+		}
+		out.SubAccounts[uid] = cp
+	}
+	return out
+}
+
+func (m *Manager) ImportState(st PersistedAuth) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, pu := range st.Users {
+		u := pu.User
+		u.PasswordHash = pu.PasswordHash
+		m.usersByID[u.UserID] = &u
+		m.usersByMail[u.Email] = &u
+	}
+	for _, pk := range st.APIKeys {
+		k := pk.Key
+		k.Passphrase = pk.Passphrase
+		m.apiKeys[k.APIKey] = &k
+		m.apiSecrets[k.APIKey] = pk.Secret
+	}
+	for uid, list := range st.SubAccounts {
+		subs := make([]*domain.SubAccount, len(list))
+		for i := range list {
+			cp := list[i]
+			subs[i] = &cp
+		}
+		m.subAccounts[uid] = subs
+	}
+}

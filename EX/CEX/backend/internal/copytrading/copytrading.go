@@ -280,3 +280,22 @@ func (m *Manager) UserCopies(userID string, isDemo bool) []domain.CopyRelation {
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
 	return out
 }
+
+func (m *Manager) ExportState() []domain.CopyRelation {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]domain.CopyRelation, 0, len(m.copies))
+	for _, c := range m.copies {
+		out = append(out, *c)
+	}
+	return out
+}
+
+func (m *Manager) ImportState(list []domain.CopyRelation) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, c := range list {
+		cp := c
+		m.copies[c.CopyID] = &cp
+	}
+}

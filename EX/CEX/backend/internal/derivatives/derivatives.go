@@ -30,7 +30,9 @@ type Manager struct {
 	led           *ledger.Ledger
 	positions     map[posKey]*domain.Position
 	optPositions  map[string]*domain.OptionPosition
+	marginLoans   map[string]*domain.MarginBorrowRecord
 	insuranceFund float64
+	onPosUpdate   func(userID string, positions []domain.Position)
 	stopCh        chan struct{}
 }
 
@@ -40,24 +42,67 @@ func NewManager(eng *engine.Engine, led *ledger.Ledger) *Manager {
 		led:           led,
 		positions:     make(map[posKey]*domain.Position),
 		optPositions:  make(map[string]*domain.OptionPosition),
+		marginLoans:   make(map[string]*domain.MarginBorrowRecord),
 		insuranceFund: 184_520_000.0, // $184.52M OKX-grade Insurance Fund
 		stopCh:        make(chan struct{}),
 	}
 }
 
+func (m *Manager) SetPositionCallback(fn func(userID string, positions []domain.Position)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onPosUpdate = fn
+}
+
 func (m *Manager) Start() {
 	go func() {
 		tk := time.NewTicker(1200 * time.Millisecond)
+		fundTk := time.NewTicker(45 * time.Second)
 		defer tk.Stop()
+		defer fundTk.Stop()
 		for {
 			select {
 			case <-m.stopCh:
 				return
 			case <-tk.C:
 				m.markToMarketAndLiquidate()
+			case <-fundTk.C:
+				m.settlePeriodicFunding()
 			}
 		}
 	}()
+}
+
+// settlePeriodicFunding settles funding fee debit/credit on open perpetual positions
+// using the real live funding rate and records double-entry ledger entries.
+func (m *Manager) settlePeriodicFunding() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, pos := range m.positions {
+		if pos.InstType != domain.InstSwap || pos.Size <= 1e-10 {
+			continue
+		}
+		fr, _ := m.eng.GetFundingRate(pos.InstID)
+		if fr == 0 {
+			continue
+		}
+		inst, ok := m.eng.GetInstrument(pos.InstID)
+		if !ok {
+			continue
+		}
+		// Pro-rated funding settlement tick (long pays positive funding, short receives)
+		notional := pos.MarkPrice * pos.Size
+		fee := notional * fr * 0.01 // scaled tick settlement for live interactive visibility
+		if pos.PosSide == domain.PosLong {
+			fee = -fee
+		}
+		pos.FundingFeeAcc = math.Round((pos.FundingFeeAcc+fee)*10000) / 10000
+		if fee > 0 {
+			_ = m.led.Credit(pos.UserID, pos.IsDemo, domain.BucketTrading, inst.SettleCcy, fee, "funding", pos.InstID, pos.PosID, fmt.Sprintf("Funding received (rate %.4f%%)", fr*100))
+		} else if fee < 0 {
+			_ = m.led.Debit(pos.UserID, pos.IsDemo, domain.BucketTrading, inst.SettleCcy, -fee, "funding", pos.InstID, pos.PosID, fmt.Sprintf("Funding paid (rate %.4f%%)", fr*100))
+		}
+	}
 }
 
 func (m *Manager) Stop() {
@@ -620,6 +665,112 @@ func (m *Manager) CloseOptionPosition(userID string, isDemo bool, id string) err
 	_ = m.led.Credit(userID, isDemo, domain.BucketTrading, "USDT", payout, "option_close", op.InstID, op.ID, "Close option position")
 	delete(m.optPositions, id)
 	return nil
+}
+
+// ===== SPOT MARGIN BORROW / REPAY =====
+
+func (m *Manager) MarginBorrow(userID string, isDemo bool, ccy string, amount float64) (*domain.MarginBorrowRecord, error) {
+	if amount <= 0 {
+		return nil, fmt.Errorf("borrow amount must be positive")
+	}
+	ov := m.led.AccountOverview(userID, isDemo, domain.BucketTrading)
+	borrowUSD := amount * m.eng.GetUSDPrice(ccy)
+	if ov.AdjustedEquityUSD*4.0 < borrowUSD {
+		return nil, fmt.Errorf("exceeds 5x Spot Margin borrowing capacity (available collateral $%.2f)", ov.AdjustedEquityUSD)
+	}
+	if err := m.led.Credit(userID, isDemo, domain.BucketTrading, ccy, amount, "margin_borrow", "", "", fmt.Sprintf("Spot Margin borrow %.4f %s", amount, ccy)); err != nil {
+		return nil, err
+	}
+	rec := &domain.MarginBorrowRecord{
+		LoanID:    fmt.Sprintf("MB%d", posSeq.Add(1)),
+		UserID:    userID,
+		IsDemo:    isDemo,
+		Currency:  ccy,
+		Principal: amount,
+		HourlyRt:  0.000012, // ~10.5% APR
+		State:     "active",
+		CreatedAt: domain.NowMs(),
+	}
+	m.mu.Lock()
+	m.marginLoans[rec.LoanID] = rec
+	m.mu.Unlock()
+	cp := *rec
+	return &cp, nil
+}
+
+func (m *Manager) MarginRepay(userID string, isDemo bool, loanID string) (*domain.MarginBorrowRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.marginLoans[loanID]
+	if !ok || rec.UserID != userID || rec.IsDemo != isDemo || rec.State != "active" {
+		return nil, fmt.Errorf("active margin loan not found")
+	}
+	hrs := math.Max(1, float64(domain.NowMs()-rec.CreatedAt)/3600_000.0)
+	interest := math.Round(rec.Principal*rec.HourlyRt*hrs*1e8) / 1e8
+	total := rec.Principal + interest
+	if err := m.led.Debit(userID, isDemo, domain.BucketTrading, rec.Currency, total, "margin_repay", "", rec.LoanID, fmt.Sprintf("Spot Margin repay %.4f %s", total, rec.Currency)); err != nil {
+		return nil, err
+	}
+	rec.Interest = interest
+	rec.State = "repaid"
+	cp := *rec
+	return &cp, nil
+}
+
+func (m *Manager) MarginLiabilities(userID string, isDemo bool) []domain.MarginBorrowRecord {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]domain.MarginBorrowRecord, 0)
+	for _, r := range m.marginLoans {
+		if r.UserID == userID && r.IsDemo == isDemo {
+			out = append(out, *r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+	return out
+}
+
+type PersistedDerivatives struct {
+	Positions    []domain.Position           `json:"positions"`
+	OptPositions []domain.OptionPosition     `json:"optPositions"`
+	MarginLoans  []domain.MarginBorrowRecord `json:"marginLoans"`
+}
+
+func (m *Manager) ExportState() PersistedDerivatives {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := PersistedDerivatives{
+		Positions:    make([]domain.Position, 0, len(m.positions)),
+		OptPositions: make([]domain.OptionPosition, 0, len(m.optPositions)),
+		MarginLoans:  make([]domain.MarginBorrowRecord, 0, len(m.marginLoans)),
+	}
+	for _, p := range m.positions {
+		out.Positions = append(out.Positions, *p)
+	}
+	for _, o := range m.optPositions {
+		out.OptPositions = append(out.OptPositions, *o)
+	}
+	for _, r := range m.marginLoans {
+		out.MarginLoans = append(out.MarginLoans, *r)
+	}
+	return out
+}
+
+func (m *Manager) ImportState(st PersistedDerivatives) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, p := range st.Positions {
+		cp := p
+		m.positions[posKey{userID: p.UserID, isDemo: p.IsDemo, instID: p.InstID, side: p.PosSide}] = &cp
+	}
+	for _, o := range st.OptPositions {
+		cp := o
+		m.optPositions[o.ID] = &cp
+	}
+	for _, r := range st.MarginLoans {
+		cp := r
+		m.marginLoans[r.LoanID] = &cp
+	}
 }
 
 func absInt(x int) int {

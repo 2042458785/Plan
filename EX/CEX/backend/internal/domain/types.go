@@ -644,13 +644,73 @@ type User struct {
 
 type NewsItem struct {
 	ID        string   `json:"id"`
-	Category  string   `json:"category"` // flash, whale, analysis, listing
+	Category  string   `json:"category"` // flash, whale, analysis, listing, announcement
 	Title     string   `json:"title"`
 	Summary   string   `json:"summary"`
+	URL       string   `json:"url,omitempty"`
 	Sentiment string   `json:"sentiment"` // bullish, bearish, neutral
 	Coins     []string `json:"coins"`
 	Source    string   `json:"source"`
 	Timestamp int64    `json:"ts"`
+}
+
+type FundingHistoryPoint struct {
+	InstID       string  `json:"instId"`
+	FundingRate  float64 `json:"fundingRate"`
+	RealizedRate float64 `json:"realizedRate"`
+	Timestamp    int64   `json:"ts"`
+}
+
+type LongShortPoint struct {
+	Timestamp int64   `json:"ts"`
+	Ratio     float64 `json:"ratio"`
+}
+
+type FearGreedPoint struct {
+	Value          int    `json:"value"`
+	Classification string `json:"classification"`
+	Timestamp      int64  `json:"ts"`
+}
+
+type EventContract struct {
+	ContractID  string  `json:"contractId"`
+	UserID      string  `json:"userId"`
+	IsDemo      bool    `json:"isDemo"`
+	InstID      string  `json:"instId"`
+	Direction   string  `json:"direction"` // "up" or "down"
+	DurationSec int     `json:"durationSec"`
+	Stake       float64 `json:"stake"`
+	PayoutRate  float64 `json:"payoutRate"` // e.g. 1.80
+	EntryPrice  float64 `json:"entryPx"`
+	SettlePrice float64 `json:"settlePx,omitempty"`
+	Payout      float64 `json:"payout"`
+	State       string  `json:"state"` // active, won, lost, tie
+	CreatedAt   int64   `json:"cTime"`
+	ExpiresAt   int64   `json:"expTime"`
+}
+
+type PriceAlert struct {
+	AlertID     string  `json:"alertId"`
+	UserID      string  `json:"userId"`
+	InstID      string  `json:"instId"`
+	TargetPrice float64 `json:"targetPx"`
+	Direction   string  `json:"direction"` // "gte" or "lte"
+	Note        string  `json:"note,omitempty"`
+	Triggered   bool    `json:"triggered"`
+	TriggeredAt int64   `json:"triggeredAt,omitempty"`
+	CreatedAt   int64   `json:"cTime"`
+}
+
+type MarginBorrowRecord struct {
+	LoanID    string  `json:"loanId"`
+	UserID    string  `json:"userId"`
+	IsDemo    bool    `json:"isDemo"`
+	Currency  string  `json:"ccy"`
+	Principal float64 `json:"principal"`
+	Interest  float64 `json:"interest"`
+	HourlyRt  float64 `json:"hourlyRate"`
+	State     string  `json:"state"` // active, repaid
+	CreatedAt int64   `json:"cTime"`
 }
 
 func NowMs() int64 {

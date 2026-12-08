@@ -22,6 +22,7 @@ import (
 	"github.com/ddy/cex-backend/internal/domain"
 	"github.com/ddy/cex-backend/internal/earn"
 	"github.com/ddy/cex-backend/internal/engine"
+	"github.com/ddy/cex-backend/internal/events"
 	"github.com/ddy/cex-backend/internal/ledger"
 	"github.com/ddy/cex-backend/internal/p2p"
 	"github.com/ddy/cex-backend/internal/store"
@@ -46,6 +47,7 @@ type Server struct {
 	Earn        *earn.Manager
 	P2P         *p2p.Manager
 	Auth        *auth.Manager
+	Events      *events.Manager
 	Hub         *ws.Hub
 	Store       *store.FileStore
 	StaticDir   string
@@ -70,16 +72,34 @@ func NewServerWithStore(staticDir, statePath string) *Server {
 	earnMgr := earn.NewManager(eng, led)
 	p2pMgr := p2p.NewManager(eng, led)
 	authMgr := auth.NewManager(led)
+	evtMgr := events.NewManager(eng, led)
 	hub := ws.NewHub()
+
+	type fullSnapshot struct {
+		SavedAt     int64                            `json:"savedAt"`
+		Wallets     []ledger.PersistedWallet         `json:"wallets"`
+		Derivatives derivatives.PersistedDerivatives `json:"derivatives"`
+		Bots        []domain.TradingBot              `json:"bots"`
+		Copies      []domain.CopyRelation            `json:"copies"`
+		Earn        earn.PersistedEarn               `json:"earn"`
+		P2P         p2p.PersistedP2P                 `json:"p2p"`
+		Auth        auth.PersistedAuth               `json:"auth"`
+		Events      events.PersistedEvents           `json:"events"`
+	}
 
 	var fs *store.FileStore
 	if statePath != "" {
 		fs = store.NewFileStore(statePath)
-		var saved struct {
-			Wallets []ledger.PersistedWallet `json:"wallets"`
-		}
-		if ok, err := fs.Load(&saved); err == nil && ok && len(saved.Wallets) > 0 {
+		var saved fullSnapshot
+		if ok, err := fs.Load(&saved); err == nil && ok {
 			led.ImportState(saved.Wallets)
+			deriv.ImportState(saved.Derivatives)
+			botMgr.ImportState(saved.Bots)
+			copyMgr.ImportState(saved.Copies)
+			earnMgr.ImportState(saved.Earn)
+			p2pMgr.ImportState(saved.P2P)
+			authMgr.ImportState(saved.Auth)
+			evtMgr.ImportState(saved.Events)
 		}
 	}
 
@@ -92,6 +112,7 @@ func NewServerWithStore(staticDir, statePath string) *Server {
 		Earn:        earnMgr,
 		P2P:         p2pMgr,
 		Auth:        authMgr,
+		Events:      evtMgr,
 		Hub:         hub,
 		Store:       fs,
 		StaticDir:   staticDir,
@@ -99,6 +120,10 @@ func NewServerWithStore(staticDir, statePath string) *Server {
 		twapJobs:    make(map[string]*domain.TWAPJob),
 		stopCh:      make(chan struct{}),
 	}
+
+	evtMgr.SetAlertCallback(func(al domain.PriceAlert) {
+		hub.Broadcast("alerts", al.InstID, al)
+	})
 
 	eng.SetCallbacks(engine.EventCallbacks{
 		OnTrade: func(tr domain.Trade) {
@@ -167,6 +192,7 @@ func (s *Server) Start() {
 	s.Bots.Start()
 	s.Copy.Start()
 	s.Earn.Start()
+	s.Events.Start()
 	if s.Store != nil {
 		go func() {
 			tk := time.NewTicker(4 * time.Second)
@@ -188,8 +214,15 @@ func (s *Server) persistState() {
 		return
 	}
 	_ = s.Store.Save(map[string]any{
-		"savedAt": domain.NowMs(),
-		"wallets": s.Ledger.ExportState(),
+		"savedAt":     domain.NowMs(),
+		"wallets":     s.Ledger.ExportState(),
+		"derivatives": s.Derivatives.ExportState(),
+		"bots":        s.Bots.ExportState(),
+		"copies":      s.Copy.ExportState(),
+		"earn":        s.Earn.ExportState(),
+		"p2p":         s.P2P.ExportState(),
+		"auth":        s.Auth.ExportState(),
+		"events":      s.Events.ExportState(),
 	})
 }
 
@@ -205,6 +238,7 @@ func (s *Server) Stop() {
 	s.Bots.Stop()
 	s.Copy.Stop()
 	s.Earn.Stop()
+	s.Events.Stop()
 }
 
 func (s *Server) Handler() http.Handler {
@@ -220,6 +254,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v5/public/vip-tiers", s.handleVIPTiers)
 	mux.HandleFunc("/api/v5/public/chains", s.handleChains)
 	mux.HandleFunc("/api/v5/public/news", s.handleNews)
+	mux.HandleFunc("/api/v5/public/fear-greed", s.handleFearGreed)
+	mux.HandleFunc("/api/v5/public/funding-history", s.handleFundingHistory)
+	mux.HandleFunc("/api/v5/public/long-short-ratio", s.handleLongShortRatio)
+
+	// Event Contracts & Real-Time Price Alerts
+	mux.HandleFunc("/api/v5/events/create", s.handleEventCreate)
+	mux.HandleFunc("/api/v5/events/list", s.handleEventsList)
+	mux.HandleFunc("/api/v5/alerts", s.handleAlerts)
+
+	// Spot Margin Borrow / Repay
+	mux.HandleFunc("/api/v5/margin/borrow", s.handleMarginBorrow)
+	mux.HandleFunc("/api/v5/margin/repay", s.handleMarginRepay)
+	mux.HandleFunc("/api/v5/margin/liabilities", s.handleMarginLiabilities)
 
 	// Market Data
 	mux.HandleFunc("/api/v5/market/tickers", s.handleTickers)
@@ -420,7 +467,137 @@ func (s *Server) handleChains(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleNews(w http.ResponseWriter, r *http.Request) {
+	if feed := s.Engine.Feed(); feed != nil {
+		if live := feed.FetchOKXAnnouncements(); len(live) > 0 {
+			writeOK(w, live)
+			return
+		}
+	}
 	writeOK(w, s.Auth.NewsFeed())
+}
+
+func (s *Server) handleFearGreed(w http.ResponseWriter, r *http.Request) {
+	if feed := s.Engine.Feed(); feed != nil {
+		writeOK(w, feed.FetchFearGreed())
+		return
+	}
+	writeOK(w, []domain.FearGreedPoint{{Value: 50, Classification: "Neutral", Timestamp: domain.NowMs()}})
+}
+
+func (s *Server) handleFundingHistory(w http.ResponseWriter, r *http.Request) {
+	instID := r.URL.Query().Get("instId")
+	if instID == "" {
+		instID = "BTC-USDT-SWAP"
+	}
+	writeOK(w, s.Engine.Feed().FetchFundingHistory(instID))
+}
+
+func (s *Server) handleLongShortRatio(w http.ResponseWriter, r *http.Request) {
+	ccy := r.URL.Query().Get("ccy")
+	if ccy == "" {
+		ccy = "BTC"
+	}
+	writeOK(w, s.Engine.Feed().FetchLongShortRatio(ccy))
+}
+
+func (s *Server) handleEventCreate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		InstID      string  `json:"instId"`
+		Direction   string  `json:"direction"`
+		DurationSec int     `json:"durationSec"`
+		Stake       float64 `json:"stake"`
+	}
+	raw, err := readJSON(r, &req)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	uid, isDemo := s.userContext(r, raw)
+	c, err := s.Events.CreateContract(uid, isDemo, req.InstID, req.Direction, req.DurationSec, req.Stake)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(w, c)
+}
+
+func (s *Server) handleEventsList(w http.ResponseWriter, r *http.Request) {
+	uid, isDemo := s.userContext(r, nil)
+	writeOK(w, s.Events.UserContracts(uid, isDemo))
+}
+
+func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		uid, _ := s.userContext(r, nil)
+		writeOK(w, s.Events.UserAlerts(uid))
+	case http.MethodPost:
+		var req struct {
+			InstID   string  `json:"instId"`
+			TargetPx float64 `json:"targetPx"`
+			Note     string  `json:"note"`
+		}
+		raw, err := readJSON(r, &req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		uid, _ := s.userContext(r, raw)
+		a, err := s.Events.CreateAlert(uid, req.InstID, req.TargetPx, req.Note)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeOK(w, a)
+	case http.MethodDelete:
+		uid, _ := s.userContext(r, nil)
+		s.Events.DeleteAlert(uid, r.URL.Query().Get("alertId"))
+		writeOK(w, map[string]any{"deleted": true})
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "GET/POST/DELETE")
+	}
+}
+
+func (s *Server) handleMarginBorrow(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Ccy    string  `json:"ccy"`
+		Amount float64 `json:"amt"`
+	}
+	raw, err := readJSON(r, &req)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	uid, isDemo := s.userContext(r, raw)
+	rec, err := s.Derivatives.MarginBorrow(uid, isDemo, req.Ccy, req.Amount)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(w, rec)
+}
+
+func (s *Server) handleMarginRepay(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		LoanID string `json:"loanId"`
+	}
+	raw, err := readJSON(r, &req)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	uid, isDemo := s.userContext(r, raw)
+	rec, err := s.Derivatives.MarginRepay(uid, isDemo, req.LoanID)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(w, rec)
+}
+
+func (s *Server) handleMarginLiabilities(w http.ResponseWriter, r *http.Request) {
+	uid, isDemo := s.userContext(r, nil)
+	writeOK(w, s.Derivatives.MarginLiabilities(uid, isDemo))
 }
 
 func (s *Server) handleTickers(w http.ResponseWriter, r *http.Request) {

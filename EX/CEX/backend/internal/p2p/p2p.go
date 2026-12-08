@@ -337,3 +337,41 @@ func (m *Manager) ConvertHistory(userID string) []domain.ConvertRecord {
 	copy(out, m.converts[userID])
 	return out
 }
+
+type PersistedP2P struct {
+	Ads      []domain.P2PAd                    `json:"ads"`
+	Orders   []domain.P2POrder                 `json:"orders"`
+	Converts map[string][]domain.ConvertRecord `json:"converts"`
+}
+
+func (m *Manager) ExportState() PersistedP2P {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := PersistedP2P{
+		Ads:      append([]domain.P2PAd(nil), m.ads...),
+		Orders:   make([]domain.P2POrder, 0, len(m.orders)),
+		Converts: make(map[string][]domain.ConvertRecord, len(m.converts)),
+	}
+	for _, o := range m.orders {
+		out.Orders = append(out.Orders, *o)
+	}
+	for uid, list := range m.converts {
+		out.Converts[uid] = append([]domain.ConvertRecord(nil), list...)
+	}
+	return out
+}
+
+func (m *Manager) ImportState(st PersistedP2P) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(st.Ads) > 0 {
+		m.ads = st.Ads
+	}
+	for _, o := range st.Orders {
+		cp := o
+		m.orders[o.OrderID] = &cp
+	}
+	for uid, list := range st.Converts {
+		m.converts[uid] = list
+	}
+}
