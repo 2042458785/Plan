@@ -13,6 +13,9 @@ import {
 import { useExchange } from '../context/ExchangeContext'
 import { apiGet, apiPost, fmtUSD } from '../services/api'
 import { ChainNetwork, DepositWithdrawRecord, LedgerBill, ProofOfReserves } from '../types/exchange'
+import { CoinIcon } from '../components/CoinIcon'
+import { QRCodeSVG } from '../components/QRCodeSVG'
+import { Sparkline } from '../components/Sparkline'
 
 export const AssetsPage: React.FC = () => {
   const { overview, hideBalances, refreshAccount, notify, t } = useExchange()
@@ -188,28 +191,36 @@ export const AssetsPage: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex flex-wrap gap-2.5">
-          <button
-            onClick={() => setModal('deposit')}
-            className="px-5 py-2.5 rounded-full bg-[#bcff2f] text-black font-black text-xs flex items-center gap-1.5"
-          >
-            <ArrowDownToLine className="w-4 h-4" />
-            {t('多链充币', 'Deposit')}
-          </button>
-          <button
-            onClick={() => setModal('withdraw')}
-            className="px-5 py-2.5 rounded-full bg-[var(--bg-lv3)] hover:bg-[var(--border-strong)] font-bold text-xs flex items-center gap-1.5"
-          >
-            <ArrowUpFromLine className="w-4 h-4" />
-            {t('链上提币', 'Withdraw')}
-          </button>
-          <button
-            onClick={() => setModal('transfer')}
-            className="px-5 py-2.5 rounded-full border border-[var(--border-strong)] hover:border-[#bcff2f] font-bold text-xs flex items-center gap-1.5"
-          >
-            <ArrowLeftRight className="w-4 h-4" />
-            {t('资金划转 (0费)', 'Transfer')}
-          </button>
+        <div className="flex flex-wrap items-center gap-4">
+          {overview?.equityCurve && overview.equityCurve.length > 1 && (
+            <div className="hidden xl:flex flex-col items-end pr-4 border-r border-[var(--border-subtle)]">
+              <span className="text-[10px] text-[var(--text-tertiary)] mb-1">{t('实时净值曲线', 'Live Equity Curve')}</span>
+              <Sparkline data={overview.equityCurve} positive={(overview.todayPnlUsd ?? 0) >= 0} width={140} height={36} />
+            </div>
+          )}
+          <div className="flex flex-wrap gap-2.5">
+            <button
+              onClick={() => setModal('deposit')}
+              className="px-5 py-2.5 rounded-full okx-btn-primary text-xs flex items-center gap-1.5"
+            >
+              <ArrowDownToLine className="w-4 h-4" />
+              {t('多链充币', 'Deposit')}
+            </button>
+            <button
+              onClick={() => setModal('withdraw')}
+              className="px-5 py-2.5 rounded-full bg-[var(--bg-lv2)] hover:bg-[var(--bg-lv3)] border border-[var(--border-strong)] font-bold text-xs flex items-center gap-1.5"
+            >
+              <ArrowUpFromLine className="w-4 h-4" />
+              {t('链上提币', 'Withdraw')}
+            </button>
+            <button
+              onClick={() => setModal('transfer')}
+              className="px-5 py-2.5 rounded-full border border-[var(--border-strong)] hover:border-white font-bold text-xs flex items-center gap-1.5"
+            >
+              <ArrowLeftRight className="w-4 h-4" />
+              {t('资金划转 (0费)', 'Transfer')}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -255,7 +266,12 @@ export const AssetsPage: React.FC = () => {
               <tbody className="divide-y divide-[var(--border-subtle)]/50 font-mono tabular-nums">
                 {visibleBalances.map((b, i) => (
                   <tr key={`${b.bucket}-${b.ccy}-${i}`} className="hover:bg-white/5">
-                    <td className="py-3 px-4 font-sans font-bold">{b.ccy}</td>
+                    <td className="py-3 px-4 font-sans font-bold">
+                      <div className="flex items-center gap-2">
+                        <CoinIcon ccy={b.ccy} size={22} />
+                        <span>{b.ccy}</span>
+                      </div>
+                    </td>
                     <td className="py-3 px-3 font-sans text-xs">
                       <span className="px-2 py-0.5 rounded bg-[var(--bg-lv3)] text-[var(--text-secondary)] uppercase">
                         {b.bucket}
@@ -442,7 +458,7 @@ export const AssetsPage: React.FC = () => {
               <label className="text-[var(--text-tertiary)] block mb-1">{t('划转数量', 'Amount')}</label>
               <input value={trfAmt} onChange={(e) => setTrfAmt(e.target.value)} className="okx-input w-full px-3 py-2 rounded-lg font-mono text-sm" />
             </div>
-            <button onClick={submitTransfer} className="w-full py-3 rounded-xl bg-[#bcff2f] text-black font-black text-sm">
+            <button onClick={submitTransfer} className="w-full py-3 rounded-full okx-btn-primary text-sm">
               {t('确认划转', 'Confirm Transfer')}
             </button>
           </div>
@@ -471,18 +487,19 @@ export const AssetsPage: React.FC = () => {
                 </select>
               </div>
             </div>
-            <div className="okx-card rounded-xl p-3 space-y-1.5">
-              <div className="text-[10px] text-[var(--text-tertiary)]">{t('您的专属多链充值地址', 'Deposit Address')}</div>
-              <div className="flex items-center justify-between gap-2 font-mono text-[11px] break-all">
-                <span className="text-[#bcff2f]">{depAddr || 'Generating...'}</span>
+            <div className="okx-card rounded-xl p-3.5 flex items-center gap-3.5">
+              <QRCodeSVG value={depAddr || `${dwCcy}:${dwChain}`} size={92} />
+              <div className="min-w-0 flex-1 space-y-1.5">
+                <div className="text-[10px] text-[var(--text-tertiary)]">{t('您的专属多链充值地址', 'Deposit Address')} ({dwChain})</div>
+                <div className="font-mono text-[11px] break-all text-[var(--text-primary)] font-semibold">{depAddr || 'Generating...'}</div>
                 <button
                   onClick={() => {
                     navigator.clipboard?.writeText(depAddr)
                     notify(t('地址已复制', 'Address copied'), 'info')
                   }}
-                  className="p-1.5 rounded bg-white/10 hover:bg-white/20 shrink-0"
+                  className="px-2.5 py-1 rounded-md bg-white/10 hover:bg-white/20 inline-flex items-center gap-1 text-[11px]"
                 >
-                  <Copy className="w-3.5 h-3.5" />
+                  <Copy className="w-3 h-3" /> {t('复制地址', 'Copy')}
                 </button>
               </div>
             </div>
@@ -490,7 +507,7 @@ export const AssetsPage: React.FC = () => {
               <label className="text-[var(--text-tertiary)] block mb-1">{t('模拟链上入账金额', 'Simulate On-Chain Deposit Amount')}</label>
               <input value={dwAmt} onChange={(e) => setDwAmt(e.target.value)} className="okx-input w-full px-3 py-2 rounded-lg font-mono text-sm" />
             </div>
-            <button onClick={submitDeposit} className="w-full py-3 rounded-xl bg-[#bcff2f] text-black font-black text-sm">
+            <button onClick={submitDeposit} className="w-full py-3 rounded-full okx-btn-primary text-sm">
               {t('触发链上确认并入账资金账户', 'Credit On-Chain Deposit')}
             </button>
           </div>

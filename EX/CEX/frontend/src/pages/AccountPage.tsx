@@ -3,6 +3,7 @@ import { Award, CheckCircle2, Copy, Key, Lock, Shield, Trash2, UserCheck, Users 
 import { useExchange } from '../context/ExchangeContext'
 import { apiDelete, apiGet, apiPost, fmtUSD, setAuthToken } from '../services/api'
 import { APIKeyItem, SubAccountItem, VIPTier } from '../types/exchange'
+import { QRCodeSVG } from '../components/QRCodeSVG'
 
 export const AccountPage: React.FC = () => {
   const { user, refreshAccount, notify, t } = useExchange()
@@ -193,13 +194,17 @@ export const AccountPage: React.FC = () => {
                   {user?.totpEnabled ? t('已启用', 'ENABLED') : t('未开启', 'INACTIVE')}
                 </span>
               </div>
-              <div className="font-mono text-[11px] bg-black/40 p-2.5 rounded break-all">
-                Secret: <b className="text-[#bcff2f]">{user?.totpSecret}</b>
+              <div className="flex items-center gap-3.5 bg-black/30 p-3 rounded-xl">
+                <QRCodeSVG value={`otpauth://totp/OKX-CEX:${user?.email || 'trader'}?secret=${user?.totpSecret || 'DEMO'}&issuer=OKX-Pro-CEX`} size={84} />
+                <div className="font-mono text-[11px] break-all space-y-1">
+                  <div className="text-[10px] text-[var(--text-tertiary)] font-sans">{t('使用 Google Authenticator 扫码或输入密钥', 'Scan with Google Authenticator or enter key')}</div>
+                  <div>Secret: <b className="text-white">{user?.totpSecret}</b></div>
+                </div>
               </div>
               {!user?.totpEnabled && (
                 <div className="flex gap-2">
                   <input value={totpCode} onChange={(e) => setTotpCode(e.target.value)} placeholder="6-digit TOTP (or 123456)" className="okx-input flex-1 px-3 py-1.5 rounded-lg font-mono" />
-                  <button onClick={enableTOTP} className="px-4 py-1.5 rounded-lg bg-[#bcff2f] text-black font-bold">{t('验证并开启', 'Enable 2FA')}</button>
+                  <button onClick={enableTOTP} className="px-4 py-1.5 rounded-full okx-btn-primary">{t('验证并开启', 'Enable 2FA')}</button>
                 </div>
               )}
             </div>
@@ -307,7 +312,7 @@ export const AccountPage: React.FC = () => {
               <label className="text-[var(--text-tertiary)] block mb-1">Passphrase</label>
               <input value={keyPass} onChange={(e) => setKeyPass(e.target.value)} className="okx-input w-full px-3 py-2 rounded-lg font-mono" />
             </div>
-            <button onClick={createAPIKey} className="w-full py-3 rounded-xl bg-[#bcff2f] text-black font-black text-sm">
+            <button onClick={createAPIKey} className="w-full py-3 rounded-full okx-btn-primary text-sm">
               {t('生成 v5 API Key & Secret', 'Generate API Key')}
             </button>
 

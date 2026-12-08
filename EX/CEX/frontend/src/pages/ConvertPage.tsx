@@ -3,6 +3,7 @@ import { ArrowDownUp, CheckCircle2, Clock, Sparkles } from 'lucide-react'
 import { useExchange } from '../context/ExchangeContext'
 import { apiGet, apiPost } from '../services/api'
 import { ConvertQuote, ConvertRecord } from '../types/exchange'
+import { CoinIcon } from '../components/CoinIcon'
 
 const COINS = ['USDT', 'BTC', 'ETH', 'SOL', 'OKB', 'BNB', 'XRP', 'DOGE', 'TON', 'SUI', 'USDC']
 
@@ -90,6 +91,7 @@ export const ConvertPage: React.FC = () => {
             </span>
           </div>
           <div className="flex items-center gap-3">
+            <CoinIcon ccy={fromCcy} size={30} />
             <select
               value={fromCcy}
               onChange={(e) => {
@@ -135,6 +137,7 @@ export const ConvertPage: React.FC = () => {
             <span>{t('当前持有', 'Balance')}: <b className="font-mono text-[var(--text-primary)]">{getBal(toCcy).toFixed(4)} {toCcy}</b></span>
           </div>
           <div className="flex items-center gap-3">
+            <CoinIcon ccy={toCcy} size={30} />
             <select
               value={toCcy}
               onChange={(e) => {
@@ -177,7 +180,7 @@ export const ConvertPage: React.FC = () => {
           <button
             disabled={loading}
             onClick={fetchQuote}
-            className="w-full py-3.5 rounded-xl bg-[#bcff2f] hover:brightness-95 text-black font-black text-sm transition"
+            className="w-full py-3.5 rounded-full okx-btn-primary text-sm transition"
           >
             {loading ? t('正在获取机构报价...', 'Fetching RFQ Quote...') : t('预览 0 手续费闪兑报价', 'Preview 0-Fee Quote')}
           </button>

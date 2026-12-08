@@ -189,7 +189,7 @@ export const CopyTradingPage: React.FC = () => {
 
             <button
               onClick={() => setSelected(tr)}
-              className="w-full py-2.5 rounded-xl bg-[#bcff2f] hover:brightness-95 text-black font-black text-xs transition"
+              className="w-full py-2.5 rounded-full okx-btn-primary text-xs transition"
             >
               {t('立即跟单', 'Copy Trader')}
             </button>
@@ -219,7 +219,7 @@ export const CopyTradingPage: React.FC = () => {
                 <input value={slPct} onChange={(e) => setSlPct(e.target.value)} className="okx-input w-full px-3 py-2 rounded-lg font-mono" />
               </div>
             </div>
-            <button onClick={submitFollow} className="w-full py-3 rounded-xl bg-[#bcff2f] text-black font-black text-sm">
+            <button onClick={submitFollow} className="w-full py-3 rounded-full okx-btn-primary text-sm">
               {t('确认启动跟单', 'Confirm & Start Copying')}
             </button>
           </div>

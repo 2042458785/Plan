@@ -260,9 +260,9 @@ export const BotsPage: React.FC = () => {
 
             <button
               onClick={createBot}
-              className="w-full py-3 rounded-xl bg-[#bcff2f] hover:brightness-95 text-black font-black text-sm flex items-center justify-center gap-2"
+              className="w-full py-3 rounded-full okx-btn-primary text-sm flex items-center justify-center gap-2"
             >
-              <Play className="w-4 h-4 fill-black" />
+              <Play className="w-4 h-4 fill-current" />
               {t('立即创建并运行策略', 'Create & Launch Bot')}
             </button>
           </div>
@@ -320,38 +320,62 @@ export const BotsPage: React.FC = () => {
               const up = b.totalPnl >= 0
               return (
                 <div key={b.botId} className="okx-panel rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${b.state === 'running' ? 'bg-up/20 text-up' : 'bg-white/10 text-[var(--text-tertiary)]'}`}>
-                        {b.state === 'running' ? '● RUNNING' : 'STOPPED'}
-                      </span>
-                      <span className="font-bold text-base">{b.name}</span>
-                      <span className="text-xs text-[var(--text-tertiary)]">{b.instId}</span>
-                    </div>
-                    <div className="text-xs text-[var(--text-tertiary)] mt-1 font-mono">
-                      {t('投入', 'Inv')}: {fmtUSD(b.investment)} · {t('区间', 'Range')}: {b.lowerPx} ~ {b.upperPx} · {t('套利成交', 'Fills')}: {b.matchedTrades} {t('次', 'x')}
-                    </div>
-                  </div>
+                  <div className="w-full">
+                    <div className="flex flex-wrap items-center justify-between gap-4">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${b.state === 'running' ? 'bg-up/20 text-up' : 'bg-white/10 text-[var(--text-tertiary)]'}`}>
+                            {b.state === 'running' ? '● RUNNING' : 'STOPPED'}
+                          </span>
+                          <span className="font-bold text-base">{b.name}</span>
+                          <span className="text-xs text-[var(--text-tertiary)]">{b.instId}</span>
+                        </div>
+                        <div className="text-xs text-[var(--text-tertiary)] mt-1 font-mono">
+                          {t('投入', 'Inv')}: {fmtUSD(b.investment)} · {t('区间', 'Range')}: {b.lowerPx} ~ {b.upperPx} · {t('穿网成交', 'Fills')}: {b.matchedTrades} {t('次', 'x')}
+                        </div>
+                      </div>
 
-                  <div className="flex items-center gap-6 font-mono tabular-nums">
-                    <div>
-                      <div className="text-[10px] text-[var(--text-tertiary)]">{t('已实现网格利润', 'Grid Profit')}</div>
-                      <div className="font-bold text-up">+{fmtUSD(b.realizedPnl)}</div>
-                    </div>
-                    <div>
-                      <div className="text-[10px] text-[var(--text-tertiary)]">{t('总盈亏 / ROI', 'Total PnL / ROI')}</div>
-                      <div className={`font-black text-base ${up ? 'text-up' : 'text-down'}`}>
-                        {up ? '+' : ''}{fmtUSD(b.totalPnl)} ({up ? '+' : ''}{b.roi.toFixed(2)}%)
+                      <div className="flex items-center gap-6 font-mono tabular-nums">
+                        <div>
+                          <div className="text-[10px] text-[var(--text-tertiary)]">{t('已实现网格利润', 'Grid Profit')}</div>
+                          <div className="font-bold text-up">+{fmtUSD(b.realizedPnl)}</div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-[var(--text-tertiary)]">{t('总盈亏 / ROI', 'Total PnL / ROI')}</div>
+                          <div className={`font-black text-base ${up ? 'text-up' : 'text-down'}`}>
+                            {up ? '+' : ''}{fmtUSD(b.totalPnl)} ({up ? '+' : ''}{b.roi.toFixed(2)}%)
+                          </div>
+                        </div>
+                        {b.state === 'running' && (
+                          <button
+                            onClick={() => stopBot(b.botId)}
+                            className="px-4 py-2 rounded-full bg-down/20 text-down hover:bg-down hover:text-white font-bold text-xs flex items-center gap-1.5 transition"
+                          >
+                            <Square className="w-3.5 h-3.5 fill-current" />
+                            {t('停止并结算', 'Stop & Settle')}
+                          </button>
+                        )}
                       </div>
                     </div>
-                    {b.state === 'running' && (
-                      <button
-                        onClick={() => stopBot(b.botId)}
-                        className="px-4 py-2 rounded-xl bg-down/20 text-down hover:bg-down hover:text-white font-bold text-xs flex items-center gap-1.5 transition"
-                      >
-                        <Square className="w-3.5 h-3.5 fill-current" />
-                        {t('停止并结算', 'Stop & Settle')}
-                      </button>
+
+                    {/* Real Per-Grid Fill Execution Log */}
+                    {b.fills && b.fills.length > 0 && (
+                      <div className="mt-3 pt-3 border-t border-[var(--border-subtle)]/70">
+                        <div className="text-[11px] text-[var(--text-tertiary)] mb-1.5 font-medium">
+                          {t('实时网格成交记录 (最近 5 笔)', 'Recent Grid Fill Executions')}
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 text-[11px] font-mono tabular-nums">
+                          {b.fills.slice(0, 6).map((fl) => (
+                            <div key={fl.fillId} className="okx-card rounded-lg px-2.5 py-1.5 flex items-center justify-between">
+                              <span className={fl.side === 'buy' ? 'text-up font-bold' : 'text-down font-bold'}>
+                                {fl.side.toUpperCase()} {fl.sz}
+                              </span>
+                              <span>@${fmtPrice(fl.px, 2)}</span>
+                              <span className="text-up">{fl.profit > 0 ? `+$${fl.profit.toFixed(3)}` : '建仓'}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
                     )}
                   </div>
                 </div>

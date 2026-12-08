@@ -3,6 +3,7 @@ import { Coins, Landmark, Rocket, ShieldCheck, X } from 'lucide-react'
 import { useExchange } from '../context/ExchangeContext'
 import { apiGet, apiPost, fmtCompact, fmtUSD } from '../services/api'
 import { EarnProduct, EarnSubscription, LoanPosition } from '../types/exchange'
+import { CoinIcon } from '../components/CoinIcon'
 
 export const EarnPage: React.FC = () => {
   const { tickers, refreshAccount, notify, t } = useExchange()
@@ -185,9 +186,10 @@ export const EarnPage: React.FC = () => {
                   <span className="text-[10px] px-2 py-0.5 rounded bg-[#bcff2f]/15 text-[#bcff2f] font-bold">{p.tag}</span>
                   <span className="text-[11px] text-[var(--text-tertiary)]">{p.riskLevel}</span>
                 </div>
-                <h3 className="font-bold text-base mt-2 flex items-center gap-1.5">
-                  {p.category === 'jumpstart' && <Rocket className="w-4 h-4 text-[#bcff2f]" />}
-                  {p.name}
+                <h3 className="font-bold text-base mt-2 flex items-center gap-2">
+                  <CoinIcon ccy={p.ccy} size={22} />
+                  {p.category === 'jumpstart' && <Rocket className="w-4 h-4 text-amber-400" />}
+                  <span>{p.name}</span>
                 </h3>
                 <div className="mt-3 flex items-baseline gap-2">
                   <span className="text-3xl font-black text-up font-mono">
@@ -207,7 +209,7 @@ export const EarnPage: React.FC = () => {
                   setSelProd(p)
                   setSubAmt(String(Math.max(p.minAmt, p.ccy === 'USDT' ? 500 : p.minAmt * 10)))
                 }}
-                className="w-full py-2.5 rounded-xl bg-[#bcff2f] hover:brightness-95 text-black font-black text-xs transition"
+                className="w-full py-2.5 rounded-full okx-btn-primary text-xs transition"
               >
                 {t('立即申购赚币', 'Subscribe Now')}
               </button>
@@ -267,7 +269,7 @@ export const EarnPage: React.FC = () => {
 
             <button
               onClick={handleBorrow}
-              className="w-full py-3 rounded-xl bg-[#bcff2f] text-black font-black text-sm"
+              className="w-full py-3 rounded-full okx-btn-primary text-sm"
             >
               {t('确认质押借币', 'Confirm Borrow')}
             </button>
@@ -342,7 +344,7 @@ export const EarnPage: React.FC = () => {
               <label className="text-xs text-[var(--text-tertiary)] block mb-1">{t('申购金额', 'Amount')} ({selProd.ccy})</label>
               <input value={subAmt} onChange={(e) => setSubAmt(e.target.value)} className="okx-input w-full px-3 py-2 rounded-lg font-mono text-sm" />
             </div>
-            <button onClick={handleSubscribe} className="w-full py-3 rounded-xl bg-[#bcff2f] text-black font-black text-sm">
+            <button onClick={handleSubscribe} className="w-full py-3 rounded-full okx-btn-primary text-sm">
               {t('确认申购', 'Confirm Subscription')}
             </button>
           </div>

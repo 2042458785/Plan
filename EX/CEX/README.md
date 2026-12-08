@@ -8,12 +8,11 @@
 
 ## 核心功能全景
 
-### 1. 纳秒级撮合与核心交易引擎 (`backend/internal/engine`, `derivatives`)
-- **33 个实时交易对**：18 个主流现货 (`BTC/ETH/SOL/OKB/BNB/XRP/DOGE/TON/SUI/PEPE...`)、10 个 USDT 本位永续合约（最高 `125x`）、币本位永续、当季交割合约、以及盘前交易 (`MON-USDT-PRE`, `MEGA-USDT-PRE`)。
-- **全订单类型 FIFO 撮合**：限价 (`Limit`)、市价 (`Market`)、只做 Maker (`Post-Only`)、立即成交或取消 (`IOC`)、全额成交或取消 (`FOK`)、冰山委托 (`Iceberg` 自动补单)、计划委托 (`Trigger`)、跟踪止损 (`Trailing Stop`)、时间加权 (`TWAP`)、以及防自成交保护 (`STP`)。
-- **实时多周期 K 线与深度图**：完全对齐 APK 内嵌 `OKTradingView` 规范（`1s`~`1W`、MA7/25/99、BOLL、成交量柱、SVG 深度图、WebSocket 实时 Tick 推送）。
-- **合约风控与衍生品**：标记价/指数价双锚定、8 小时资金费率公式与倒计时、全仓/逐仓模式、实时未实现盈亏/ROE/强平价/ADL 指示灯、仓位止盈止损、一键追加保证金、自动强平与 $184.52M 保险基金。
-- **欧式期权 T 型报价盘**：基于 **Black-Scholes** 模型实时计算隐含波动率微笑 (`IV Smile`) 及 `Delta / Gamma / Theta / Vega`，支持一键买卖平仓。
+### 1. 实盘全球行情直连与纳秒级撮合核心 (`backend/internal/marketfeed`, `engine`, `derivatives`, `store`)
+- **直连 OKX v5 全球实盘数据流**：启动即同步真实全球现货/永续/交割行情、25 档实时盘口深度（并与本地用户挂单实时合并）、真实历史 K 线、真实标记价、真实未平仓量 (OI)、真实资金费率以及实时期权链 IV/Greeks（离线或单测环境自动平滑降级）。
+- **全订单类型 FIFO 撮合与触价闭环**：限价 (`Limit`)、市价 (`Market`)、只做 Maker (`Post-Only`)、IOC、FOK、冰山自动补单 (`Iceberg`)、计划委托 (`Trigger`)、跟踪止损 (`Trailing Stop`)、**真实定时分片 TWAP 调度器**、以及防自成交保护 (`STP`)；挂单在实盘价格触及时自动完成复式账本与衍生品持仓闭环结算。
+- **OKX Pro 极简纯黑专业交易终端**：K 线图实时绘制您的 **持仓开仓均价线、强平价线、TP/SL 线与限价挂单线**；盘口支持三态切换与多档精度聚合、1x–125x 交互式杠杆滑块、盈亏/强平计算器、一键反手与分批平仓。
+- **原子磁盘持久化**：账户余额、复式账单与实盘记录定时及退出前原子落盘 (`backend/data/cex_state.json`)，重启服务不丢失资产状态。
 
 ### 2. 策略机器人、跟单、金融赚币与 C2C 生态 (`bots`, `copytrading`, `earn`, `p2p`)
 - **8 大量化策略机器人**：现货网格、合约网格、现货/合约马丁格尔 (DCA)、定投、屯币宝、资金费率套利、信号机器人 + 策略广场一键免费复制 + AI 参数自动填充 + 实时穿网套利结算。

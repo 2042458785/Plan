@@ -15,6 +15,31 @@ export const P2PPage: React.FC = () => {
   const [payMethod, setPayMethod] = useState('')
   const [activeOrder, setActiveOrder] = useState<P2POrder | null>(null)
   const [chatText, setChatText] = useState('')
+  const [publishOpen, setPublishOpen] = useState(false)
+  const [pubPrice, setPubPrice] = useState('7.24')
+  const [pubAvail, setPubAvail] = useState('10000')
+  const [pubTerms, setPubTerms] = useState('实名转账，核实秒放币，蓝盾保障。')
+
+  const publishAd = async () => {
+    try {
+      await apiPost('/api/v5/p2p/ad', {
+        side,
+        cryptoCcy: 'USDT',
+        fiatCcy: fiat,
+        price: parseFloat(pubPrice) || 7.24,
+        available: parseFloat(pubAvail) || 5000,
+        minLimit: 100,
+        maxLimit: 50000,
+        paymentMethods: fiat === 'CNY' ? ['支付宝', '微信支付', '银行卡'] : ['Wise', 'Bank Transfer'],
+        terms: pubTerms,
+      })
+      notify(t('您的 C2C 商家广告已发布上线！', 'Your P2P ad is now live!'))
+      setPublishOpen(false)
+      await loadData()
+    } catch (e: any) {
+      notify(e.message, 'error')
+    }
+  }
 
   const loadData = useCallback(async () => {
     try {
@@ -118,6 +143,13 @@ export const P2PPage: React.FC = () => {
             <option value="CNY" className="bg-[#121212]">CNY ¥</option>
             <option value="USD" className="bg-[#121212]">USD $</option>
           </select>
+
+          <button
+            onClick={() => setPublishOpen(true)}
+            className="px-4 py-1.5 rounded-full okx-btn-primary text-xs"
+          >
+            + {t('发布广告', 'Post Ad')}
+          </button>
         </div>
       </div>
 
@@ -337,6 +369,34 @@ export const P2PPage: React.FC = () => {
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+      {/* Publish P2P Merchant Ad Modal */}
+      {publishOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setPublishOpen(false)}>
+          <div className="okx-panel rounded-2xl p-6 w-full max-w-md space-y-4 border border-[var(--border-strong)] text-xs" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-base">{t('发布 C2C 商家广告', 'Publish P2P Merchant Ad')} ({fiat})</h3>
+              <button onClick={() => setPublishOpen(false)}><X className="w-4 h-4" /></button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="text-[var(--text-tertiary)] block mb-1">{t('单价', 'Price')} ({fiat})</label>
+                <input value={pubPrice} onChange={(e) => setPubPrice(e.target.value)} className="okx-input w-full px-3 py-2 rounded-lg font-mono" />
+              </div>
+              <div>
+                <label className="text-[var(--text-tertiary)] block mb-1">{t('挂单数量 (USDT)', 'Quantity (USDT)')}</label>
+                <input value={pubAvail} onChange={(e) => setPubAvail(e.target.value)} className="okx-input w-full px-3 py-2 rounded-lg font-mono" />
+              </div>
+            </div>
+            <div>
+              <label className="text-[var(--text-tertiary)] block mb-1">{t('交易条款', 'Terms')}</label>
+              <input value={pubTerms} onChange={(e) => setPubTerms(e.target.value)} className="okx-input w-full px-3 py-2 rounded-lg" />
+            </div>
+            <button onClick={publishAd} className="w-full py-3 rounded-full okx-btn-primary text-sm">
+              {t('立即上线挂单', 'Publish Live Ad')}
+            </button>
           </div>
         </div>
       )}

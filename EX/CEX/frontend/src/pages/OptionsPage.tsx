@@ -276,8 +276,18 @@ export const OptionsPage: React.FC = () => {
               <div><div className="text-[10px] text-[var(--text-tertiary)]">Delta Δ</div><div className="font-bold">{selected.delta}</div></div>
               <div><div className="text-[10px] text-[var(--text-tertiary)]">Gamma Γ</div><div className="font-bold">{selected.gamma.toFixed(5)}</div></div>
               <div><div className="text-[10px] text-[var(--text-tertiary)]">Theta Θ</div><div className="font-bold text-down">{selected.theta}</div></div>
-              <div><div className="text-[10px] text-[var(--text-tertiary)]">Vega ν</div><div className="font-bold text-[#bcff2f]">{selected.vega}</div></div>
+              <div><div className="text-[10px] text-[var(--text-tertiary)]">Vega ν</div><div className="font-bold">{selected.vega}</div></div>
             </div>
+
+            {/* Interactive SVG Option Expiry Payoff Diagram */}
+            <OptionPayoffSVG
+              isCall={selected.optType === 'C'}
+              isBuy={side === 'buy'}
+              strike={selected.strike}
+              premium={selected.markPx}
+              spot={spotPx}
+              qty={parseFloat(qty) || 1}
+            />
 
             <div className="grid grid-cols-2 gap-2">
               <button
@@ -303,12 +313,64 @@ export const OptionsPage: React.FC = () => {
               </div>
             </div>
 
-            <button onClick={submitOption} className="w-full py-2.5 rounded-xl bg-[#bcff2f] text-black font-black text-sm">
+            <button onClick={submitOption} className="w-full py-3 rounded-full okx-btn-primary text-sm">
               {t('立即下单成交', 'Execute Option Order')}
             </button>
           </div>
         </div>
       )}
+    </div>
+  )
+}
+
+const OptionPayoffSVG: React.FC<{
+  isCall: boolean
+  isBuy: boolean
+  strike: number
+  premium: number
+  spot: number
+  qty: number
+}> = ({ isCall, isBuy, strike, premium, spot, qty }) => {
+  const minS = strike * 0.78
+  const maxS = strike * 1.22
+  const pts: { s: number; pnl: number }[] = []
+  for (let i = 0; i <= 40; i++) {
+    const s = minS + ((maxS - minS) * i) / 40
+    const intr = isCall ? Math.max(0, s - strike) : Math.max(0, strike - s)
+    const pnl = (isBuy ? intr - premium : premium - intr) * qty
+    pts.push({ s, pnl })
+  }
+  const minP = Math.min(...pts.map((p) => p.pnl), -premium * qty)
+  const maxP = Math.max(...pts.map((p) => p.pnl), premium * qty)
+  const rangeP = maxP - minP || 1
+  const W = 360
+  const H = 108
+  const zeroY = H - 14 - ((0 - minP) / rangeP) * (H - 28)
+  const spotX = ((Math.min(maxS, Math.max(minS, spot)) - minS) / (maxS - minS)) * W
+  const breakeven = isCall ? strike + premium : strike - premium
+
+  const poly = pts
+    .map((p) => {
+      const x = ((p.s - minS) / (maxS - minS)) * W
+      const y = H - 14 - ((p.pnl - minP) / rangeP) * (H - 28)
+      return `${x.toFixed(1)},${y.toFixed(1)}`
+    })
+    .join(' ')
+
+  return (
+    <div className="okx-card rounded-xl p-3 space-y-1.5">
+      <div className="flex justify-between text-[10px] text-[var(--text-tertiary)] font-mono">
+        <span>到期盈亏曲线 (Payoff at Expiry)</span>
+        <span>盈亏平衡: <b className="text-white">${breakeven.toFixed(0)}</b></span>
+      </div>
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-24">
+        <line x1="0" y1={zeroY} x2={W} y2={zeroY} stroke="#333" strokeDasharray="3 3" />
+        <line x1={spotX} y1="6" x2={spotX} y2={H - 10} stroke="#f59e0b" strokeDasharray="2 2" />
+        <polyline fill="none" stroke={isBuy ? '#00b865' : '#f6465d'} strokeWidth="2" points={poly} />
+        <text x={Math.min(W - 44, Math.max(4, spotX - 18))} y="12" fill="#f59e0b" fontSize="9" fontFamily="monospace">
+          Spot
+        </text>
+      </svg>
     </div>
   )
 }
