@@ -16,13 +16,15 @@ var upgrader = websocket.Upgrader{
 }
 
 type ClientMessage struct {
-	Op   string     `json:"op"` // subscribe, unsubscribe, ping
-	Args []SubTopic `json:"args,omitempty"`
+	Op    string     `json:"op"` // subscribe, unsubscribe, ping, login
+	Token string     `json:"token,omitempty"`
+	Args  []SubTopic `json:"args,omitempty"`
 }
 
 type SubTopic struct {
-	Channel string `json:"channel"` // tickers, books, trades, orders
+	Channel string `json:"channel"` // tickers, books, trades, orders, alerts
 	InstID  string `json:"instId,omitempty"`
+	Token   string `json:"token,omitempty"`
 }
 
 type PushMessage struct {
@@ -31,10 +33,11 @@ type PushMessage struct {
 }
 
 type client struct {
-	conn *websocket.Conn
-	send chan []byte
-	mu   sync.RWMutex
-	subs map[string]bool // "channel:instId" or "channel:*"
+	conn   *websocket.Conn
+	send   chan []byte
+	mu     sync.RWMutex
+	userID string
+	subs   map[string]bool // "channel:instId" or "channel:*"
 }
 
 func (c *client) subscribed(channel, instID string) bool {
@@ -43,10 +46,20 @@ func (c *client) subscribed(channel, instID string) bool {
 	return c.subs[channel+":*"] || c.subs[channel+":"+instID]
 }
 
-// Hub manages concurrent WebSocket connections with OKX v5 channel semantics.
+func (c *client) getUserID() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.userID
+}
+
+// Hub manages concurrent WebSocket connections with OKX v5 channel semantics
+// and per-user isolation on private channels (orders, alerts).
 type Hub struct {
-	mu      sync.RWMutex
-	clients map[*client]bool
+	mu            sync.RWMutex
+	clients       map[*client]bool
+	validateToken func(token string) (string, bool)
+	defaultUserID string
+	strictAuth    bool
 }
 
 func NewHub() *Hub {
@@ -55,14 +68,42 @@ func NewHub() *Hub {
 	}
 }
 
+func (h *Hub) SetAuth(validate func(token string) (string, bool), defaultUserID string, strict bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.validateToken = validate
+	h.defaultUserID = defaultUserID
+	h.strictAuth = strict
+}
+
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
+	uid := ""
+	tok := r.URL.Query().Get("token")
+	if tok == "" {
+		tok = r.Header.Get("Authorization")
+	}
+	h.mu.RLock()
+	validator := h.validateToken
+	defUID := h.defaultUserID
+	strict := h.strictAuth
+	h.mu.RUnlock()
+
+	if tok != "" && validator != nil {
+		if resolved, ok := validator(tok); ok {
+			uid = resolved
+		}
+	} else if !strict {
+		uid = defUID
+	}
+
 	c := &client{
-		conn: conn,
-		send: make(chan []byte, 256),
+		conn:   conn,
+		send:   make(chan []byte, 256),
+		userID: uid,
 		subs: map[string]bool{
 			"tickers:*": true,
 		},
@@ -114,9 +155,36 @@ func (h *Hub) readPump(c *client) {
 			case c.send <- []byte(`{"event":"pong"}`):
 			default:
 			}
+		case "login":
+			tok := msg.Token
+			if tok == "" && len(msg.Args) > 0 {
+				tok = msg.Args[0].Token
+			}
+			h.mu.RLock()
+			validator := h.validateToken
+			h.mu.RUnlock()
+			if validator != nil {
+				if uid, ok := validator(tok); ok {
+					c.mu.Lock()
+					c.userID = uid
+					c.mu.Unlock()
+					select {
+					case c.send <- []byte(`{"event":"login","code":"0"}`):
+					default:
+					}
+					continue
+				}
+			}
+			select {
+			case c.send <- []byte(`{"event":"login","code":"1","msg":"invalid token"}`):
+			default:
+			}
 		case "subscribe":
 			c.mu.Lock()
 			for _, arg := range msg.Args {
+				if (arg.Channel == "orders" || arg.Channel == "alerts") && c.userID == "" {
+					continue
+				}
 				inst := arg.InstID
 				if inst == "" {
 					inst = "*"
@@ -177,6 +245,36 @@ func (h *Hub) Broadcast(channel, instID string, data any) {
 	}
 	for c := range h.clients {
 		if c.subscribed(channel, instID) {
+			select {
+			case c.send <- payload:
+			default:
+			}
+		}
+	}
+	h.mu.RUnlock()
+}
+
+// BroadcastUser delivers private channel payloads (orders, alerts) strictly to sockets
+// authenticated as targetUserID.
+func (h *Hub) BroadcastUser(targetUserID, channel, instID string, data any) {
+	if targetUserID == "" {
+		return
+	}
+	h.mu.RLock()
+	if len(h.clients) == 0 {
+		h.mu.RUnlock()
+		return
+	}
+	payload, err := json.Marshal(PushMessage{
+		Arg:  SubTopic{Channel: channel, InstID: instID},
+		Data: data,
+	})
+	if err != nil {
+		h.mu.RUnlock()
+		return
+	}
+	for c := range h.clients {
+		if c.getUserID() == targetUserID && c.subscribed(channel, instID) {
 			select {
 			case c.send <- payload:
 			default:

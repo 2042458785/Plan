@@ -32,10 +32,15 @@ import (
 var twapSeq atomic.Uint64
 
 type frozenLock struct {
-	ccy    string
-	amount float64
-	isDemo bool
-	userID string
+	Ccy    string  `json:"ccy"`
+	Amount float64 `json:"amount"`
+	IsDemo bool    `json:"isDemo"`
+	UserID string  `json:"userId"`
+}
+
+type ipBucket struct {
+	tokens   float64
+	lastRef  time.Time
 }
 
 type Server struct {
@@ -56,6 +61,8 @@ type Server struct {
 	orderLocks  map[string]*frozenLock
 	twapMu      sync.RWMutex
 	twapJobs    map[string]*domain.TWAPJob
+	rateMu      sync.Mutex
+	rateBuckets map[string]*ipBucket
 	stopCh      chan struct{}
 }
 
@@ -74,6 +81,7 @@ func NewServerWithStore(staticDir, statePath string) *Server {
 	authMgr := auth.NewManager(led)
 	evtMgr := events.NewManager(eng, led)
 	hub := ws.NewHub()
+	hub.SetAuth(authMgr.ValidateToken, authMgr.DefaultUserID(), os.Getenv("CEX_STRICT_AUTH") == "1")
 
 	type fullSnapshot struct {
 		SavedAt     int64                            `json:"savedAt"`
@@ -85,8 +93,13 @@ func NewServerWithStore(staticDir, statePath string) *Server {
 		P2P         p2p.PersistedP2P                 `json:"p2p"`
 		Auth        auth.PersistedAuth               `json:"auth"`
 		Events      events.PersistedEvents           `json:"events"`
+		OpenOrders  []domain.Order                   `json:"openOrders,omitempty"`
+		OrderLocks  map[string]frozenLock            `json:"orderLocks,omitempty"`
+		TWAPJobs    []domain.TWAPJob                 `json:"twapJobs,omitempty"`
 	}
 
+	restoredLocks := make(map[string]*frozenLock)
+	restoredTWAP := make(map[string]*domain.TWAPJob)
 	var fs *store.FileStore
 	if statePath != "" {
 		fs = store.NewFileStore(statePath)
@@ -100,6 +113,15 @@ func NewServerWithStore(staticDir, statePath string) *Server {
 			p2pMgr.ImportState(saved.P2P)
 			authMgr.ImportState(saved.Auth)
 			evtMgr.ImportState(saved.Events)
+			eng.ImportOpenOrders(saved.OpenOrders)
+			for oid, lk := range saved.OrderLocks {
+				cp := lk
+				restoredLocks[oid] = &cp
+			}
+			for _, j := range saved.TWAPJobs {
+				cp := j
+				restoredTWAP[cp.TwapID] = &cp
+			}
 		}
 	}
 
@@ -116,13 +138,14 @@ func NewServerWithStore(staticDir, statePath string) *Server {
 		Hub:         hub,
 		Store:       fs,
 		StaticDir:   staticDir,
-		orderLocks:  make(map[string]*frozenLock),
-		twapJobs:    make(map[string]*domain.TWAPJob),
+		orderLocks:  restoredLocks,
+		twapJobs:    restoredTWAP,
+		rateBuckets: make(map[string]*ipBucket),
 		stopCh:      make(chan struct{}),
 	}
 
 	evtMgr.SetAlertCallback(func(al domain.PriceAlert) {
-		hub.Broadcast("alerts", al.InstID, al)
+		hub.BroadcastUser(al.UserID, "alerts", al.InstID, al)
 	})
 
 	eng.SetCallbacks(engine.EventCallbacks{
@@ -136,7 +159,7 @@ func NewServerWithStore(staticDir, statePath string) *Server {
 			hub.Broadcast("books", snap.InstID, snap)
 		},
 		OnOrderUpdate: func(ord *domain.Order) {
-			hub.Broadcast("orders", ord.InstID, ord)
+			hub.BroadcastUser(ord.UserID, "orders", ord.InstID, ord)
 		},
 		OnUserFill: func(ord *domain.Order, tr domain.Trade) {
 			s.settleDelayedFill(ord, tr)
@@ -167,13 +190,13 @@ func (s *Server) settleDelayedFill(ord *domain.Order, tr domain.Trade) {
 		// Update or release remaining frozen lock
 		s.lockMu.Lock()
 		if lk, exists := s.orderLocks[ord.OrderID]; exists {
-			lk.amount = math.Max(0, lk.amount-consumed)
+			lk.Amount = math.Max(0, lk.Amount-consumed)
 			if ord.State == domain.OrderFilled || ord.State == domain.OrderCanceled {
-				rem := lk.amount
+				rem := lk.Amount
 				delete(s.orderLocks, ord.OrderID)
 				s.lockMu.Unlock()
 				if rem > 1e-10 {
-					s.Ledger.Unfreeze(lk.userID, lk.isDemo, domain.BucketTrading, lk.ccy, rem)
+					s.Ledger.Unfreeze(lk.UserID, lk.IsDemo, domain.BucketTrading, lk.Ccy, rem)
 				}
 				return
 			}
@@ -182,8 +205,29 @@ func (s *Server) settleDelayedFill(ord *domain.Order, tr domain.Trade) {
 		return
 	}
 
-	// Derivatives delayed fill (Limit / Trigger / Trailing Stop)
-	_, _ = s.Derivatives.ApplyFill(ord, tr.Price, tr.Size, tr.MakerFee)
+	// Derivatives delayed fill (Limit / Trigger / Trailing Stop):
+	// Release proportional pre-frozen margin lock so ApplyFill can cleanly debit exact margin+fee.
+	var unfreezeAmt float64
+	var unfreezeLock frozenLock
+	s.lockMu.Lock()
+	if lk, exists := s.orderLocks[ord.OrderID]; exists {
+		unfreezeLock = *lk
+		if ord.State == domain.OrderFilled || ord.State == domain.OrderCanceled {
+			unfreezeAmt = lk.Amount
+			delete(s.orderLocks, ord.OrderID)
+		} else if ord.Size > 0 {
+			unfreezeAmt = math.Min(lk.Amount, lk.Amount*(tr.Size/ord.Size))
+			lk.Amount = math.Max(0, lk.Amount-unfreezeAmt)
+		}
+	}
+	s.lockMu.Unlock()
+	if unfreezeAmt > 1e-10 {
+		s.Ledger.Unfreeze(unfreezeLock.UserID, unfreezeLock.IsDemo, domain.BucketTrading, unfreezeLock.Ccy, unfreezeAmt)
+	}
+	if _, err := s.Derivatives.ApplyFill(ord, tr.Price, tr.Size, tr.MakerFee); err != nil {
+		// Margin insufficient on delayed fill: ensure no orphan lock remains
+		s.releaseOrderLock(ord.OrderID)
+	}
 }
 
 func (s *Server) Start() {
@@ -193,6 +237,18 @@ func (s *Server) Start() {
 	s.Copy.Start()
 	s.Earn.Start()
 	s.Events.Start()
+	// Resume any unfinished persisted TWAP jobs
+	s.twapMu.RLock()
+	resumeJobs := make([]*domain.TWAPJob, 0)
+	for _, j := range s.twapJobs {
+		if j.State == "running" && j.CompletedSlices < j.Slices {
+			resumeJobs = append(resumeJobs, j)
+		}
+	}
+	s.twapMu.RUnlock()
+	for _, j := range resumeJobs {
+		go s.runTWAPJob(j)
+	}
 	if s.Store != nil {
 		go func() {
 			tk := time.NewTicker(4 * time.Second)
@@ -213,6 +269,20 @@ func (s *Server) persistState() {
 	if s.Store == nil {
 		return
 	}
+	s.lockMu.Lock()
+	locks := make(map[string]frozenLock, len(s.orderLocks))
+	for oid, lk := range s.orderLocks {
+		locks[oid] = *lk
+	}
+	s.lockMu.Unlock()
+
+	s.twapMu.RLock()
+	twaps := make([]domain.TWAPJob, 0, len(s.twapJobs))
+	for _, j := range s.twapJobs {
+		twaps = append(twaps, *j)
+	}
+	s.twapMu.RUnlock()
+
 	_ = s.Store.Save(map[string]any{
 		"savedAt":     domain.NowMs(),
 		"wallets":     s.Ledger.ExportState(),
@@ -223,6 +293,9 @@ func (s *Server) persistState() {
 		"p2p":         s.P2P.ExportState(),
 		"auth":        s.Auth.ExportState(),
 		"events":      s.Events.ExportState(),
+		"openOrders":  s.Engine.ExportOpenOrders(),
+		"orderLocks":  locks,
+		"twapJobs":    twaps,
 	})
 }
 
@@ -358,7 +431,74 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("/", s.serveSPA)
 	}
 
-	return corsMiddleware(mux)
+	return corsMiddleware(s.rateLimitMiddleware(s.authGuardMiddleware(mux)))
+}
+
+func (s *Server) rateLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			ip := r.RemoteAddr
+			if idx := strings.LastIndex(ip, ":"); idx > 0 {
+				ip = ip[:idx]
+			}
+			now := time.Now()
+			s.rateMu.Lock()
+			b, ok := s.rateBuckets[ip]
+			if !ok {
+				b = &ipBucket{tokens: 250, lastRef: now}
+				s.rateBuckets[ip] = b
+			}
+			elapsed := now.Sub(b.lastRef).Seconds()
+			b.tokens = math.Min(250, b.tokens+elapsed*120)
+			b.lastRef = now
+			if b.tokens < 1 {
+				s.rateMu.Unlock()
+				writeErr(w, http.StatusTooManyRequests, "rate limit exceeded")
+				return
+			}
+			b.tokens -= 1
+			s.rateMu.Unlock()
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isPublicRoute(path string) bool {
+	return !strings.HasPrefix(path, "/api/v5/") ||
+		strings.HasPrefix(path, "/api/v5/public/") ||
+		strings.HasPrefix(path, "/api/v5/market/") ||
+		strings.HasPrefix(path, "/api/v5/system/") ||
+		strings.HasPrefix(path, "/api/v5/auth/")
+}
+
+func (s *Server) authGuardMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isPublicRoute(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// Buffer body once so HMAC verification can read it without breaking handlers
+		var raw []byte
+		if r.Body != nil {
+			raw, _ = io.ReadAll(io.LimitReader(r.Body, 2<<20))
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+		_, err := s.Auth.Authenticate(
+			r.Header.Get("Authorization"),
+			r.Header.Get("OK-ACCESS-KEY"),
+			r.Header.Get("OK-ACCESS-SIGN"),
+			r.Header.Get("OK-ACCESS-TIMESTAMP"),
+			r.Header.Get("OK-ACCESS-PASSPHRASE"),
+			r.Method,
+			r.URL.RequestURI(),
+			string(raw),
+		)
+		if err != nil {
+			writeErr(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func corsMiddleware(next http.Handler) http.Handler {
@@ -836,7 +976,7 @@ func (s *Server) handlePlaceOrder(w http.ResponseWriter, r *http.Request) {
 			}
 		} else if leftLock > 1e-10 {
 			s.lockMu.Lock()
-			s.orderLocks[ord.OrderID] = &frozenLock{ccy: lockCcy, amount: leftLock, isDemo: isDemo, userID: uid}
+			s.orderLocks[ord.OrderID] = &frozenLock{Ccy: lockCcy, Amount: leftLock, IsDemo: isDemo, UserID: uid}
 			s.lockMu.Unlock()
 		}
 
@@ -847,9 +987,47 @@ func (s *Server) handlePlaceOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// DERIVATIVES (SWAP / FUTURES / PREMARKET) settlement flow
+	// DERIVATIVES (SWAP / FUTURES / PREMARKET) settlement flow with pre-order initial margin freezing
+	posSide := ord.PosSide
+	if posSide == "" || posSide == domain.PosNet {
+		if ord.Side == domain.SideBuy {
+			posSide = domain.PosLong
+		} else {
+			posSide = domain.PosShort
+		}
+	}
+	isOpening := !ord.ReduceOnly && ((posSide == domain.PosLong && ord.Side == domain.SideBuy) ||
+		(posSide == domain.PosShort && ord.Side == domain.SideSell))
+
+	var derivLockAmt float64
+	if isOpening {
+		lev := ord.Leverage
+		if lev <= 0 {
+			lev = 10
+		}
+		if lev > float64(inst.MaxLeverage) {
+			lev = float64(inst.MaxLeverage)
+		}
+		refPx := ord.Price
+		if refPx <= 0 {
+			refPx = ord.TriggerPrice
+		}
+		if refPx <= 0 {
+			refPx = lastPx * 1.02
+		}
+		notional := refPx * ord.Size
+		derivLockAmt = notional/lev + notional*inst.TakerFee
+		if err := s.Ledger.Freeze(uid, isDemo, domain.BucketTrading, inst.SettleCcy, derivLockAmt); err != nil {
+			writeErr(w, http.StatusBadRequest, "insufficient margin to place derivative order: "+err.Error())
+			return
+		}
+	}
+
 	res, err := s.Engine.SubmitOrder(ord)
 	if err != nil || res.Rejected {
+		if derivLockAmt > 0 {
+			s.Ledger.Unfreeze(uid, isDemo, domain.BucketTrading, inst.SettleCcy, derivLockAmt)
+		}
 		msg := res.RejectReason
 		if err != nil {
 			msg = err.Error()
@@ -858,10 +1036,30 @@ func (s *Server) handlePlaceOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Release frozen margin proportionally for immediate fills before ApplyFill debits exact margin
+	var releasedImmediate float64
+	if derivLockAmt > 0 {
+		if ord.State == domain.OrderFilled || ord.State == domain.OrderCanceled {
+			releasedImmediate = derivLockAmt
+		} else if ord.FilledSize > 0 && ord.Size > 0 {
+			releasedImmediate = math.Min(derivLockAmt, derivLockAmt*(ord.FilledSize/ord.Size))
+		}
+		if releasedImmediate > 1e-10 {
+			s.Ledger.Unfreeze(uid, isDemo, domain.BucketTrading, inst.SettleCcy, releasedImmediate)
+		}
+		leftLock := math.Max(0, derivLockAmt-releasedImmediate)
+		if leftLock > 1e-10 && (ord.State == domain.OrderLive || ord.State == domain.OrderPartiallyFilled || ord.State == domain.OrderPendingTrigger) {
+			s.lockMu.Lock()
+			s.orderLocks[ord.OrderID] = &frozenLock{Ccy: inst.SettleCcy, Amount: leftLock, IsDemo: isDemo, UserID: uid}
+			s.lockMu.Unlock()
+		}
+	}
+
 	var updatedPos *domain.Position
 	for _, tr := range res.Trades {
 		pos, derr := s.Derivatives.ApplyFill(ord, tr.Price, tr.Size, tr.TakerFee)
 		if derr != nil {
+			s.releaseOrderLock(ord.OrderID)
 			writeErr(w, http.StatusBadRequest, derr.Error())
 			return
 		}
@@ -923,8 +1121,8 @@ func (s *Server) releaseOrderLock(orderID string) {
 		delete(s.orderLocks, orderID)
 	}
 	s.lockMu.Unlock()
-	if ok && lk.amount > 0 {
-		s.Ledger.Unfreeze(lk.userID, lk.isDemo, domain.BucketTrading, lk.ccy, lk.amount)
+	if ok && lk.Amount > 0 {
+		s.Ledger.Unfreeze(lk.UserID, lk.IsDemo, domain.BucketTrading, lk.Ccy, lk.Amount)
 	}
 }
 
@@ -968,93 +1166,97 @@ func (s *Server) startTWAPJob(uid string, isDemo bool, req placeOrderReq, slices
 	s.twapJobs[job.TwapID] = job
 	s.twapMu.Unlock()
 
-	go func() {
-		sliceQty := req.Size / float64(slices)
-		for i := 0; i < slices; i++ {
-			if i > 0 {
-				select {
-				case <-s.stopCh:
-					return
-				case <-time.After(time.Duration(intervalSec) * time.Second):
-				}
-			}
-			s.twapMu.RLock()
-			canceled := job.State != "running"
-			s.twapMu.RUnlock()
-			if canceled {
-				return
-			}
-			inst, ok := s.Engine.GetInstrument(req.InstID)
-			if !ok {
-				return
-			}
-			ord := &domain.Order{
-				UserID:     uid,
-				IsDemo:     isDemo,
-				InstID:     req.InstID,
-				InstType:   inst.InstType,
-				Side:       req.Side,
-				PosSide:    req.PosSide,
-				MarginMode: req.MarginMode,
-				OrderType:  domain.OrderMarket,
-				Size:       sliceQty,
-				Leverage:   req.Leverage,
-				ReduceOnly: req.ReduceOnly,
-			}
-			if inst.InstType == domain.InstSpot {
-				lastPx := s.Engine.GetPrice(req.InstID)
-				lockCcy := inst.BaseCcy
-				lockAmt := sliceQty
-				if ord.Side == domain.SideBuy {
-					lockCcy = inst.QuoteCcy
-					lockAmt = lastPx * 1.03 * sliceQty * (1 + inst.TakerFee)
-				}
-				if err := s.Ledger.Freeze(uid, isDemo, domain.BucketTrading, lockCcy, lockAmt); err != nil {
-					continue
-				}
-				res, err := s.Engine.SubmitOrder(ord)
-				if err != nil {
-					s.Ledger.Unfreeze(uid, isDemo, domain.BucketTrading, lockCcy, lockAmt)
-					continue
-				}
-				consumed := 0.0
-				for _, tr := range res.Trades {
-					if ord.Side == domain.SideBuy {
-						cost := tr.Price*tr.Size + tr.TakerFee
-						consumed += cost
-						s.Ledger.ConsumeFrozen(uid, isDemo, domain.BucketTrading, inst.QuoteCcy, cost, tr.TakerFee, "twap_buy", inst.InstID, tr.TradeID, "TWAP slice buy")
-						_ = s.Ledger.Credit(uid, isDemo, domain.BucketTrading, inst.BaseCcy, tr.Size, "twap_buy", inst.InstID, tr.TradeID, "TWAP slice receive")
-					} else {
-						consumed += tr.Size
-						s.Ledger.ConsumeFrozen(uid, isDemo, domain.BucketTrading, inst.BaseCcy, tr.Size, 0, "twap_sell", inst.InstID, tr.TradeID, "TWAP slice sell")
-						_ = s.Ledger.Credit(uid, isDemo, domain.BucketTrading, inst.QuoteCcy, math.Max(0, tr.Price*tr.Size-tr.TakerFee), "twap_sell", inst.InstID, tr.TradeID, "TWAP slice proceeds")
-					}
-					s.updateTWAPStats(job, tr.Price, tr.Size)
-				}
-				if left := math.Max(0, lockAmt-consumed); left > 1e-10 {
-					s.Ledger.Unfreeze(uid, isDemo, domain.BucketTrading, lockCcy, left)
-				}
-			} else {
-				res, err := s.Engine.SubmitOrder(ord)
-				if err == nil {
-					for _, tr := range res.Trades {
-						_, _ = s.Derivatives.ApplyFill(ord, tr.Price, tr.Size, tr.TakerFee)
-						s.updateTWAPStats(job, tr.Price, tr.Size)
-					}
-				}
-			}
-			s.twapMu.Lock()
-			job.CompletedSlices++
-			job.UpdatedAt = domain.NowMs()
-			if job.CompletedSlices >= job.Slices && job.State == "running" {
-				job.State = "completed"
-			}
-			s.twapMu.Unlock()
-		}
-	}()
+	go s.runTWAPJob(job)
 
 	cp := *job
 	return &cp
+}
+
+func (s *Server) runTWAPJob(job *domain.TWAPJob) {
+	sliceQty := job.TotalSize / float64(job.Slices)
+	s.twapMu.RLock()
+	startIdx := job.CompletedSlices
+	s.twapMu.RUnlock()
+	for i := startIdx; i < job.Slices; i++ {
+		if i > startIdx {
+			select {
+			case <-s.stopCh:
+				return
+			case <-time.After(time.Duration(job.IntervalSec) * time.Second):
+			}
+		}
+		s.twapMu.RLock()
+		canceled := job.State != "running"
+		s.twapMu.RUnlock()
+		if canceled {
+			return
+		}
+		inst, ok := s.Engine.GetInstrument(job.InstID)
+		if !ok {
+			return
+		}
+		ord := &domain.Order{
+			UserID:     job.UserID,
+			IsDemo:     job.IsDemo,
+			InstID:     job.InstID,
+			InstType:   inst.InstType,
+			Side:       job.Side,
+			PosSide:    job.PosSide,
+			MarginMode: job.MarginMode,
+			OrderType:  domain.OrderMarket,
+			Size:       sliceQty,
+			Leverage:   job.Leverage,
+		}
+		if inst.InstType == domain.InstSpot {
+			lastPx := s.Engine.GetPrice(job.InstID)
+			lockCcy := inst.BaseCcy
+			lockAmt := sliceQty
+			if ord.Side == domain.SideBuy {
+				lockCcy = inst.QuoteCcy
+				lockAmt = lastPx * 1.03 * sliceQty * (1 + inst.TakerFee)
+			}
+			if err := s.Ledger.Freeze(job.UserID, job.IsDemo, domain.BucketTrading, lockCcy, lockAmt); err != nil {
+				continue
+			}
+			res, err := s.Engine.SubmitOrder(ord)
+			if err != nil {
+				s.Ledger.Unfreeze(job.UserID, job.IsDemo, domain.BucketTrading, lockCcy, lockAmt)
+				continue
+			}
+			consumed := 0.0
+			for _, tr := range res.Trades {
+				if ord.Side == domain.SideBuy {
+					cost := tr.Price*tr.Size + tr.TakerFee
+					consumed += cost
+					s.Ledger.ConsumeFrozen(job.UserID, job.IsDemo, domain.BucketTrading, inst.QuoteCcy, cost, tr.TakerFee, "twap_buy", inst.InstID, tr.TradeID, "TWAP slice buy")
+					_ = s.Ledger.Credit(job.UserID, job.IsDemo, domain.BucketTrading, inst.BaseCcy, tr.Size, "twap_buy", inst.InstID, tr.TradeID, "TWAP slice receive")
+				} else {
+					consumed += tr.Size
+					s.Ledger.ConsumeFrozen(job.UserID, job.IsDemo, domain.BucketTrading, inst.BaseCcy, tr.Size, 0, "twap_sell", inst.InstID, tr.TradeID, "TWAP slice sell")
+					_ = s.Ledger.Credit(job.UserID, job.IsDemo, domain.BucketTrading, inst.QuoteCcy, math.Max(0, tr.Price*tr.Size-tr.TakerFee), "twap_sell", inst.InstID, tr.TradeID, "TWAP slice proceeds")
+				}
+				s.updateTWAPStats(job, tr.Price, tr.Size)
+			}
+			if left := math.Max(0, lockAmt-consumed); left > 1e-10 {
+				s.Ledger.Unfreeze(job.UserID, job.IsDemo, domain.BucketTrading, lockCcy, left)
+			}
+		} else {
+			res, err := s.Engine.SubmitOrder(ord)
+			if err == nil {
+				for _, tr := range res.Trades {
+					_, _ = s.Derivatives.ApplyFill(ord, tr.Price, tr.Size, tr.TakerFee)
+					s.updateTWAPStats(job, tr.Price, tr.Size)
+				}
+			}
+		}
+		s.twapMu.Lock()
+		job.CompletedSlices++
+		job.UpdatedAt = domain.NowMs()
+		if job.CompletedSlices >= job.Slices && job.State == "running" {
+			job.State = "completed"
+		}
+		s.twapMu.Unlock()
+	}
 }
 
 func (s *Server) updateTWAPStats(job *domain.TWAPJob, px, sz float64) {

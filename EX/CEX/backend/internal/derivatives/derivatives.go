@@ -30,6 +30,7 @@ type Manager struct {
 	led           *ledger.Ledger
 	positions     map[posKey]*domain.Position
 	optPositions  map[string]*domain.OptionPosition
+	optQuotes     map[string]domain.OptionContract // instId -> latest live OKX option quote
 	marginLoans   map[string]*domain.MarginBorrowRecord
 	insuranceFund float64
 	onPosUpdate   func(userID string, positions []domain.Position)
@@ -42,10 +43,18 @@ func NewManager(eng *engine.Engine, led *ledger.Ledger) *Manager {
 		led:           led,
 		positions:     make(map[posKey]*domain.Position),
 		optPositions:  make(map[string]*domain.OptionPosition),
+		optQuotes:     make(map[string]domain.OptionContract),
 		marginLoans:   make(map[string]*domain.MarginBorrowRecord),
 		insuranceFund: 184_520_000.0, // $184.52M OKX-grade Insurance Fund
 		stopCh:        make(chan struct{}),
 	}
+}
+
+func (m *Manager) HasOpenPosition(userID string, isDemo bool, instID string, side domain.PosSide) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	pos, ok := m.positions[posKey{userID: userID, isDemo: isDemo, instID: instID, side: side}]
+	return ok && pos.Size > 1e-10
 }
 
 func (m *Manager) SetPositionCallback(fn func(userID string, positions []domain.Position)) {
@@ -252,20 +261,28 @@ func (m *Manager) recomputePositionLocked(pos *domain.Position, inst domain.Inst
 	pos.MaintMarginRate = mmr
 	notional := mark * pos.Size
 	maintReq := notional * mmr
-	equity := pos.Margin + pos.UnrealizedPnL
+	// Cross Margin shares the Trading account's available settle-currency balance as additional equity buffer
+	effectiveMargin := pos.Margin
+	if pos.MarginMode == domain.MarginCross {
+		avail := m.led.Available(pos.UserID, pos.IsDemo, domain.BucketTrading, inst.SettleCcy)
+		if avail > 0 {
+			effectiveMargin += avail
+		}
+	}
+	equity := effectiveMargin + pos.UnrealizedPnL
 	if maintReq > 0 {
 		pos.MarginRatio = equity / maintReq
 	} else {
 		pos.MarginRatio = 999
 	}
 
-	// Calculate Liquidation Price
+	// Calculate Liquidation Price (Cross uses shared effective margin; Isolated uses position margin only)
 	if pos.Size > 0 {
 		if pos.PosSide == domain.PosLong {
-			liq := pos.AvgPrice - (pos.Margin-maintReq)/pos.Size
+			liq := pos.AvgPrice - (effectiveMargin-maintReq)/pos.Size
 			pos.LiqPrice = math.Max(0, liq)
 		} else {
-			liq := pos.AvgPrice + (pos.Margin-maintReq)/pos.Size
+			liq := pos.AvgPrice + (effectiveMargin-maintReq)/pos.Size
 			pos.LiqPrice = math.Max(0, liq)
 		}
 	}
@@ -313,22 +330,66 @@ func (m *Manager) markToMarketAndLiquidate() {
 
 		// Liquidation trigger when MarginRatio <= 1.0 (equity <= maintenance margin)
 		if pos.MarginRatio <= 1.0 && pos.Size > 0 {
+			// In Cross Margin mode, absorb losses exceeding isolated pos.Margin from shared Trading balance
+			if pos.MarginMode == domain.MarginCross && pos.Margin+pos.UnrealizedPnL < 0 {
+				deficit := -(pos.Margin + pos.UnrealizedPnL)
+				avail := m.led.Available(pos.UserID, pos.IsDemo, domain.BucketTrading, inst.SettleCcy)
+				deduct := math.Min(deficit, avail)
+				if deduct > 0 {
+					_ = m.led.Debit(pos.UserID, pos.IsDemo, domain.BucketTrading, inst.SettleCcy, deduct, "liquidation", pos.InstID, pos.PosID, "Cross margin liquidation deficit settlement")
+				}
+			}
 			m.insuranceFund += math.Max(0, pos.Margin+pos.UnrealizedPnL)
-			_ = m.led.Credit(pos.UserID, pos.IsDemo, domain.BucketTrading, inst.SettleCcy, 0, "liquidation", pos.InstID, pos.PosID, fmt.Sprintf("Liquidated %s at %.2f", pos.PosSide, pos.MarkPrice))
+			_ = m.led.Credit(pos.UserID, pos.IsDemo, domain.BucketTrading, inst.SettleCcy, 0, "liquidation", pos.InstID, pos.PosID, fmt.Sprintf("Liquidated %s (%s) at %.2f", pos.PosSide, pos.MarginMode, pos.MarkPrice))
 			delete(m.positions, k)
 		}
 	}
 
-	// Update Option positions mark price
-	for _, op := range m.optPositions {
-		spot := m.eng.GetUSDPrice(op.Underlying)
-		if spot <= 0 {
+	// Spot Margin 5x LTV auto-liquidation monitor (triggers when debt/collateral >= 90%)
+	type userDemoKey struct {
+		uid    string
+		isDemo bool
+	}
+	debtByUser := make(map[userDemoKey]float64)
+	for _, ln := range m.marginLoans {
+		if ln.State != "active" {
 			continue
 		}
-		T := 14.0 / 365.0
-		px, delta, _, _, _ := BlackScholes(op.OptionType == "C", spot, op.Strike, T, 0.04, 0.58)
-		op.MarkPrice = math.Round(px*100) / 100
-		op.Delta = math.Round(delta*1000) / 1000
+		hrs := math.Max(0.1, float64(domain.NowMs()-ln.CreatedAt)/3600_000.0)
+		ln.Interest = math.Round(ln.Principal*ln.HourlyRt*hrs*1e8) / 1e8
+		debtByUser[userDemoKey{ln.UserID, ln.IsDemo}] += (ln.Principal + ln.Interest) * m.eng.GetUSDPrice(ln.Currency)
+	}
+	for uk, totalDebtUSD := range debtByUser {
+		ov := m.led.AccountOverview(uk.uid, uk.isDemo, domain.BucketTrading)
+		if ov.AdjustedEquityUSD <= 0 || totalDebtUSD/ov.AdjustedEquityUSD >= 0.90 {
+			for _, ln := range m.marginLoans {
+				if ln.UserID == uk.uid && ln.IsDemo == uk.isDemo && ln.State == "active" {
+					repayAmt := ln.Principal + ln.Interest
+					avail := m.led.Available(uk.uid, uk.isDemo, domain.BucketTrading, ln.Currency)
+					if avail > 0 {
+						_ = m.led.Debit(uk.uid, uk.isDemo, domain.BucketTrading, ln.Currency, math.Min(avail, repayAmt), "margin_liquidation", "", ln.LoanID, "Spot Margin LTV >= 90% auto-liquidation")
+					}
+					ln.State = "liquidated"
+				}
+			}
+		}
+	}
+
+	// Update Option positions mark price using live OKX cached quote first, falling back to exact-expiry BS
+	for _, op := range m.optPositions {
+		if q, ok := m.optQuotes[op.InstID]; ok && q.MarkPrice > 0 {
+			op.MarkPrice = q.MarkPrice
+			op.Delta = q.Delta
+		} else {
+			spot := m.eng.GetUSDPrice(op.Underlying)
+			if spot <= 0 {
+				continue
+			}
+			T := expiryYears(op.Expiry)
+			px, delta, _, _, _ := BlackScholes(op.OptionType == "C", spot, op.Strike, T, 0.04, 0.58)
+			op.MarkPrice = math.Round(px*100) / 100
+			op.Delta = math.Round(delta*1000) / 1000
+		}
 		mult := 1.0
 		if op.Side == domain.SideSell {
 			mult = -1.0
@@ -529,6 +590,11 @@ func (m *Manager) OptionChain(underlying string) ([]domain.OptionContract, []str
 	}
 	if feed := m.eng.Feed(); feed != nil {
 		if liveContracts, liveExps, err := feed.FetchRealOptionChain(underlying, spot); err == nil && len(liveContracts) > 0 {
+			m.mu.Lock()
+			for _, c := range liveContracts {
+				m.optQuotes[c.InstID] = c
+			}
+			m.mu.Unlock()
 			return liveContracts, liveExps
 		}
 	}
@@ -605,17 +671,76 @@ func (m *Manager) OptionChain(underlying string) ([]domain.OptionContract, []str
 	return contracts, expLabels
 }
 
+func expiryYears(expiry string) float64 {
+	if expiry != "" {
+		if t, err := time.Parse("2006-01-02", expiry); err == nil {
+			days := time.Until(t).Hours() / 24.0
+			if days > 0.1 {
+				return days / 365.0
+			}
+			return 0.5 / 365.0
+		}
+	}
+	return 14.0 / 365.0
+}
+
+func (m *Manager) resolveOptionQuote(instID, underlying, expiry, optType string, strike float64) (bid, mark, ask, delta float64) {
+	m.mu.RLock()
+	q, ok := m.optQuotes[instID]
+	m.mu.RUnlock()
+	if !ok && underlying != "" {
+		// Populate live cache on demand if user trades before viewing chain
+		_, _ = m.OptionChain(underlying)
+		m.mu.RLock()
+		q, ok = m.optQuotes[instID]
+		m.mu.RUnlock()
+	}
+	if ok && q.MarkPrice > 0 {
+		bid = q.BidPrice
+		mark = q.MarkPrice
+		ask = q.AskPrice
+		if bid <= 0 {
+			bid = math.Max(0.01, mark*0.98)
+		}
+		if ask <= 0 {
+			ask = mark * 1.02
+		}
+		return bid, mark, ask, q.Delta
+	}
+	spot := m.eng.GetUSDPrice(underlying)
+	if spot <= 0 {
+		spot = 48000
+	}
+	px, d, _, _, _ := BlackScholes(optType == "C", spot, strike, expiryYears(expiry), 0.04, 0.58)
+	spread := math.Max(0.5, px*0.015)
+	return math.Max(0.01, px-spread/2), px, px + spread/2, d
+}
+
 func (m *Manager) TradeOption(userID string, isDemo bool, instID, underlying, expiry, optType string, strike float64, side domain.Side, contracts float64) (*domain.OptionPosition, error) {
 	if contracts <= 0 {
 		return nil, fmt.Errorf("contracts must be positive")
 	}
 	spot := m.eng.GetUSDPrice(underlying)
-	px, delta, _, _, _ := BlackScholes(optType == "C", spot, strike, 14.0/365.0, 0.04, 0.58)
-	cost := px * contracts
-	fee := cost * 0.0003
+	bidPx, markPx, askPx, delta := m.resolveOptionQuote(instID, underlying, expiry, optType, strike)
 
-	if err := m.led.Debit(userID, isDemo, domain.BucketTrading, "USDT", cost+fee, "option_trade", instID, "", fmt.Sprintf("%s %.2f %s", side, contracts, instID)); err != nil {
-		return nil, err
+	var entryPx, marginLock float64
+	if side == domain.SideBuy {
+		entryPx = askPx
+		cost := entryPx * contracts
+		fee := math.Min(cost*0.125, spot*contracts*0.0003)
+		if err := m.led.Debit(userID, isDemo, domain.BucketTrading, "USDT", cost+fee, "option_buy", instID, "", fmt.Sprintf("Buy %.2f %s @ $%.2f", contracts, instID, entryPx)); err != nil {
+			return nil, err
+		}
+	} else {
+		// Short option: lock initial margin (OKX-style max(15% spot, 10% spot + mark)) and credit received bid premium
+		entryPx = bidPx
+		premium := entryPx * contracts
+		fee := math.Min(premium*0.125, spot*contracts*0.0003)
+		marginLock = math.Round(math.Max(0.15*spot, 0.10*spot+markPx)*contracts*100) / 100
+		if err := m.led.Debit(userID, isDemo, domain.BucketTrading, "USDT", marginLock+fee, "option_sell_margin", instID, "", fmt.Sprintf("Lock short option margin for %.2f %s", contracts, instID)); err != nil {
+			return nil, err
+		}
+		_ = m.led.Credit(userID, isDemo, domain.BucketTrading, "USDT", premium, "option_premium", instID, "", fmt.Sprintf("Receive premium %.2f %s @ $%.2f", contracts, instID, entryPx))
 	}
 
 	op := &domain.OptionPosition{
@@ -629,9 +754,10 @@ func (m *Manager) TradeOption(userID string, isDemo bool, instID, underlying, ex
 		OptionType:    optType,
 		Side:          side,
 		Contracts:     contracts,
-		EntryPrice:    math.Round(px*100) / 100,
-		MarkPrice:     math.Round(px*100) / 100,
-		UnrealizedPnL: 0,
+		EntryPrice:    math.Round(entryPx*100) / 100,
+		MarkPrice:     math.Round(markPx*100) / 100,
+		Margin:        marginLock,
+		UnrealizedPnL: math.Round((markPx-entryPx)*contracts*func() float64 { if side == domain.SideSell { return -1 }; return 1 }()*100) / 100,
 		Delta:         math.Round(delta*1000) / 1000,
 		CreatedAt:     domain.NowMs(),
 	}
@@ -661,8 +787,15 @@ func (m *Manager) CloseOptionPosition(userID string, isDemo bool, id string) err
 	if !ok || op.UserID != userID || op.IsDemo != isDemo {
 		return fmt.Errorf("option position not found")
 	}
-	payout := math.Max(0, op.MarkPrice*op.Contracts)
-	_ = m.led.Credit(userID, isDemo, domain.BucketTrading, "USDT", payout, "option_close", op.InstID, op.ID, "Close option position")
+	if op.Side == domain.SideSell {
+		// Seller buys back option at mark price from locked margin; round-trip PnL = (entry - mark)*contracts
+		buyback := op.MarkPrice * op.Contracts
+		netReturn := math.Max(0, op.Margin-buyback)
+		_ = m.led.Credit(userID, isDemo, domain.BucketTrading, "USDT", netReturn, "option_close_short", op.InstID, op.ID, fmt.Sprintf("Close short option (buyback $%.2f)", buyback))
+	} else {
+		payout := math.Max(0, op.MarkPrice*op.Contracts)
+		_ = m.led.Credit(userID, isDemo, domain.BucketTrading, "USDT", payout, "option_close_long", op.InstID, op.ID, fmt.Sprintf("Close long option ($%.2f)", payout))
+	}
 	delete(m.optPositions, id)
 	return nil
 }

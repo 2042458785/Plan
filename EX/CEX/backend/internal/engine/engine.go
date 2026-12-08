@@ -906,6 +906,38 @@ func (e *Engine) GetTopMovers() map[string][]domain.Ticker {
 	}
 }
 
+// ExportOpenOrders returns all active resting or pending-trigger user orders for persistence.
+func (e *Engine) ExportOpenOrders() []domain.Order {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	out := make([]domain.Order, 0)
+	for _, ord := range e.orders {
+		if ord.UserID == "" || ord.UserID == "system-mm" {
+			continue
+		}
+		if ord.State == domain.OrderLive || ord.State == domain.OrderPartiallyFilled || ord.State == domain.OrderPendingTrigger {
+			out = append(out, *ord)
+		}
+	}
+	return out
+}
+
+// ImportOpenOrders restores persisted open user orders into their order books on startup.
+func (e *Engine) ImportOpenOrders(orders []domain.Order) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, o := range orders {
+		st, ok := e.states[o.InstID]
+		if !ok {
+			continue
+		}
+		cp := o
+		e.orders[cp.OrderID] = &cp
+		e.userOrders[cp.UserID] = append(e.userOrders[cp.UserID], cp.OrderID)
+		st.book.RestoreOrder(&cp)
+	}
+}
+
 func minInt(a, b int) int {
 	if a < b {
 		return a

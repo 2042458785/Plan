@@ -203,3 +203,85 @@ func TestFullDomainDiskPersistenceAcrossRestart(t *testing.T) {
 		t.Fatalf("expected persisted API key after restart")
 	}
 }
+
+func TestV4SecurityRiskAndDynamicPricing(t *testing.T) {
+	t.Setenv("CEX_OFFLINE", "1")
+	stateFile := t.TempDir() + "/cex_v4_state.json"
+	s := NewServerWithStore("", stateFile)
+	h := s.Handler()
+
+	// 1. Forged Bearer JWT MUST return 401 Unauthorized (never fall back to default user)
+	req := httptest.NewRequest("GET", "/api/v5/asset/overview", nil)
+	req.Header.Set("Authorization", "Bearer forged.invalid.token")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for forged JWT, got %d", rec.Code)
+	}
+
+	// 2. Derivative resting limit order pre-freezes margin & rejects oversized resting orders
+	availBefore := s.Ledger.Available("UID-888001", false, "trading", "USDT")
+	ordResp := doReq(t, h, "POST", "/api/v5/trade/order", map[string]any{
+		"instId": "BTC-USDT-SWAP", "side": "buy", "posSide": "long", "tdMode": "isolated",
+		"ordType": "limit", "px": 30000.0, "sz": 1.0, "lever": 10.0,
+	})
+	ordID := ordResp["data"].(map[string]any)["order"].(map[string]any)["ordId"].(string)
+	availAfter := s.Ledger.Available("UID-888001", false, "trading", "USDT")
+	if availBefore-availAfter < 2900 {
+		t.Fatalf("expected resting derivative limit order to freeze ~$3000+ margin, delta=%.2f", availBefore-availAfter)
+	}
+
+	// Oversized resting derivative order must be rejected immediately
+	bigBody, _ := json.Marshal(map[string]any{
+		"instId": "BTC-USDT-SWAP", "side": "buy", "posSide": "long", "tdMode": "isolated",
+		"ordType": "limit", "px": 30000.0, "sz": 5000.0, "lever": 10.0,
+	})
+	bigReq := httptest.NewRequest("POST", "/api/v5/trade/order", bytes.NewReader(bigBody))
+	bigRec := httptest.NewRecorder()
+	h.ServeHTTP(bigRec, bigReq)
+	if bigRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for oversized resting derivative order, got %d", bigRec.Code)
+	}
+
+	// 3. Persist & restart: resting order survives disk reload and cancel releases frozen margin
+	s.Stop()
+	s2 := NewServerWithStore("", stateFile)
+	h2 := s2.Handler()
+	pending := doReq(t, h2, "GET", "/api/v5/trade/orders-pending?instId=BTC-USDT-SWAP", nil)["data"].([]any)
+	if len(pending) != 1 {
+		t.Fatalf("expected 1 persisted resting order after restart, got %d", len(pending))
+	}
+	doReq(t, h2, "POST", "/api/v5/trade/cancel-order", map[string]any{
+		"instId": "BTC-USDT-SWAP", "ordId": ordID,
+	})
+	availRestored := s2.Ledger.Available("UID-888001", false, "trading", "USDT")
+	if availRestored < availBefore-1.0 {
+		t.Fatalf("expected frozen margin restored on cancel after restart: before=%.2f restored=%.2f", availBefore, availRestored)
+	}
+
+	// 4. Short Option locks margin + credits bid premium and closes cleanly
+	optResp := doReq(t, h2, "POST", "/api/v5/options/order", map[string]any{
+		"instId": "BTC-USD-2026-12-25-50000-C", "uly": "BTC", "expiry": "2026-12-25",
+		"optType": "C", "strike": 50000.0, "side": "sell", "contracts": 0.1,
+	})
+	optData := optResp["data"].(map[string]any)
+	if optData["margin"].(float64) <= 0 {
+		t.Fatalf("expected short option to lock positive initial margin, got %v", optData["margin"])
+	}
+	doReq(t, h2, "POST", "/api/v5/options/close", map[string]any{"id": optData["id"].(string)})
+
+	// 5. Dynamic live pricing on CopyTrading, Earn, and P2P BTC ad
+	traders := doReq(t, h2, "GET", "/api/v5/copytrading/traders", nil)["data"].([]any)
+	firstPos := traders[0].(map[string]any)["openPositions"].([]any)[0].(map[string]any)
+	if firstPos["avgPx"].(float64) <= 0 {
+		t.Fatalf("expected live-anchored lead trader avgPx > 0")
+	}
+	earnProds := doReq(t, h2, "GET", "/api/v5/earn/products?category=dual_invest", nil)["data"].([]any)
+	if len(earnProds) == 0 || earnProds[0].(map[string]any)["targetPx"].(float64) <= 0 {
+		t.Fatalf("expected dynamically priced dual_invest earn products")
+	}
+	ads := doReq(t, h2, "GET", "/api/v5/p2p/ads?crypto=BTC&fiat=USD", nil)["data"].([]any)
+	if len(ads) == 0 || ads[0].(map[string]any)["price"].(float64) <= 0 {
+		t.Fatalf("expected dynamically priced BTC/USD P2P ad")
+	}
+}

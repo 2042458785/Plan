@@ -11,6 +11,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,8 +40,12 @@ type Manager struct {
 }
 
 func NewManager(led *ledger.Ledger) *Manager {
+	secret := os.Getenv("CEX_JWT_SECRET")
+	if secret == "" {
+		secret = "okx-grade-cex-dev-jwt-secret-2026"
+	}
 	m := &Manager{
-		jwtSecret:   []byte("okx-grade-cex-super-secret-2026"),
+		jwtSecret:   []byte(secret),
 		led:         led,
 		usersByID:   make(map[string]*domain.User),
 		usersByMail: make(map[string]*domain.User),
@@ -94,7 +100,7 @@ func (m *Manager) seedNews() {
 		{ID: "N1", Category: "flash", Title: "BTC 现货 ETF 单日净流入突破 6.8 亿美元，创近月新高", Summary: "机构配置持续加速，永续合约资金费率保持健康正区间，未平仓合约规模稳步抬升。", Sentiment: "bullish", Coins: []string{"BTC"}, Source: "OKX Planet 快讯", Timestamp: now - 420_000},
 		{ID: "N2", Category: "whale", Title: "链上监测：某巨鲸从冷钱包转入 14,500 ETH 至质押合约", Summary: "随着 ETH 质押年化稳定在 3.85%，大户持续锁仓减少二级市场流通抛压。", Sentiment: "bullish", Coins: []string{"ETH"}, Source: "巨鲸追踪 WhaleAlert", Timestamp: now - 1250_000},
 		{ID: "N3", Category: "listing", Title: "Jumpstart 新币挖矿：质押 BTC / OKB 瓜分 MON & MEGA 奖池", Summary: "全新 Layer1 生态代币盘前合约已同步上线，支持最高 5x 杠杆双向交易。", Sentiment: "bullish", Coins: []string{"OKB", "BTC"}, Source: "官方公告", Timestamp: now - 3600_000},
-		{ID: "N4", Category: "analysis", Title: "SOL 生态 DEX 24 小时交易量领跑全链，衍生品多空比升至 1.24", Summary: "链上活跃地址数连续七日增长，短线关注 $230 支撑与 $250 突破阻力位。", Sentiment: "bullish", Coins: []string{"SOL"}, Source: "OKX 研究院", Timestamp: now - 7200_000},
+		{ID: "N4", Category: "analysis", Title: "SOL 生态 DEX 24 小时交易量领跑全链，衍生品资金费率保持健康", Summary: "链上活跃地址数连续七日增长，衍生品多空持仓人数比稳健抬升，关注关键趋势支撑与突破放量。", Sentiment: "bullish", Coins: []string{"SOL"}, Source: "OKX 研究院", Timestamp: now - 7200_000},
 		{ID: "N5", Category: "flash", Title: "最新一期 100% 默克尔树储备金证明 (PoR) 已发布", Summary: "BTC 储备率 104.8%、ETH 105.2%、USDT 106.4%，所有用户可实时进行自主零知识核验。", Sentiment: "neutral", Coins: []string{"BTC", "ETH", "USDT"}, Source: "安全审计中心", Timestamp: now - 14400_000},
 	}
 }
@@ -184,43 +190,103 @@ func (m *Manager) hmacSign(msg string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-// ResolveUserID validates Bearer JWT OR OKX v5 HMAC-SHA256 API headers, falling back to default demo user for frictionless interactive testing.
-func (m *Manager) ResolveUserID(authHeader, okKey, okSign, okTs, okPass, method, reqPath, body string) string {
-	// 1. OKX v5 API Key Authentication
-	if okKey != "" && okSign != "" && okTs != "" {
+// ValidateToken verifies a Bearer JWT string and returns the user ID.
+func (m *Manager) ValidateToken(tok string) (string, bool) {
+	tok = strings.TrimSpace(strings.TrimPrefix(tok, "Bearer "))
+	if tok == "" {
+		return "", false
+	}
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 || !hmac.Equal([]byte(m.hmacSign(parts[0]+"."+parts[1])), []byte(parts[2])) {
+		return "", false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", false
+	}
+	var claims struct {
+		Sub string `json:"sub"`
+		Exp int64  `json:"exp"`
+	}
+	if json.Unmarshal(raw, &claims) != nil || claims.Exp <= time.Now().Unix() || claims.Sub == "" {
+		return "", false
+	}
+	return claims.Sub, true
+}
+
+func isValidTimestampWindow(okTs string) bool {
+	if okTs == "" {
+		return false
+	}
+	var ts time.Time
+	if sec, err := strconv.ParseInt(okTs, 10, 64); err == nil {
+		if sec > 1e12 {
+			ts = time.UnixMilli(sec)
+		} else {
+			ts = time.Unix(sec, 0)
+		}
+	} else if parsed, err := time.Parse(time.RFC3339Nano, okTs); err == nil {
+		ts = parsed
+	} else if parsed, err := time.Parse(time.RFC3339, okTs); err == nil {
+		ts = parsed
+	} else {
+		return false
+	}
+	diff := time.Since(ts)
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= 5*time.Minute
+}
+
+// Authenticate strictly validates supplied credentials (OKX v5 HMAC-SHA256 with ±5m anti-replay window
+// OR Bearer JWT). Invalid/expired credentials ALWAYS return an error (never silently falling back).
+// When no credentials are supplied, it rejects if CEX_STRICT_AUTH=1, else uses default local user.
+func (m *Manager) Authenticate(authHeader, okKey, okSign, okTs, okPass, method, reqPath, body string) (string, error) {
+	// 1. OKX v5 API Key Authentication (with timestamp replay protection)
+	if okKey != "" || okSign != "" {
+		if okKey == "" || okSign == "" || !isValidTimestampWindow(okTs) {
+			return "", fmt.Errorf("invalid or expired OK-ACCESS timestamp/signature")
+		}
 		m.mu.RLock()
 		k, ok := m.apiKeys[okKey]
 		sec := m.apiSecrets[okKey]
 		m.mu.RUnlock()
-		if ok && k.Passphrase == okPass {
-			prehash := okTs + strings.ToUpper(method) + reqPath + body
-			mac := hmac.New(sha256.New, []byte(sec))
-			mac.Write([]byte(prehash))
-			expected := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-			if hmac.Equal([]byte(expected), []byte(okSign)) {
-				return k.UserID
-			}
+		if !ok || k.Passphrase != okPass {
+			return "", fmt.Errorf("invalid OKX API key or passphrase")
 		}
+		prehash := okTs + strings.ToUpper(method) + reqPath + body
+		mac := hmac.New(sha256.New, []byte(sec))
+		mac.Write([]byte(prehash))
+		expected := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		if !hmac.Equal([]byte(expected), []byte(okSign)) {
+			return "", fmt.Errorf("invalid OKX HMAC-SHA256 signature")
+		}
+		return k.UserID, nil
 	}
 
 	// 2. Bearer JWT
 	if strings.HasPrefix(authHeader, "Bearer ") {
-		tok := strings.TrimPrefix(authHeader, "Bearer ")
-		parts := strings.Split(tok, ".")
-		if len(parts) == 3 && hmac.Equal([]byte(m.hmacSign(parts[0]+"."+parts[1])), []byte(parts[2])) {
-			raw, err := base64.RawURLEncoding.DecodeString(parts[1])
-			if err == nil {
-				var claims struct {
-					Sub string `json:"sub"`
-					Exp int64  `json:"exp"`
-				}
-				if json.Unmarshal(raw, &claims) == nil && claims.Exp > time.Now().Unix() && claims.Sub != "" {
-					return claims.Sub
-				}
-			}
+		if uid, ok := m.ValidateToken(authHeader); ok {
+			return uid, nil
 		}
+		return "", fmt.Errorf("invalid or expired Bearer JWT token")
 	}
-	return m.DefaultUserID()
+
+	// 3. Unauthenticated request
+	if os.Getenv("CEX_STRICT_AUTH") == "1" {
+		return "", fmt.Errorf("authentication required")
+	}
+	return m.DefaultUserID(), nil
+}
+
+// ResolveUserID returns the resolved user ID (legacy convenience wrapper around Authenticate).
+func (m *Manager) ResolveUserID(authHeader, okKey, okSign, okTs, okPass, method, reqPath, body string) string {
+	uid, err := m.Authenticate(authHeader, okKey, okSign, okTs, okPass, method, reqPath, body)
+	if err != nil {
+		return m.DefaultUserID()
+	}
+	return uid
 }
 
 func (m *Manager) GetUser(userID string) *domain.User {

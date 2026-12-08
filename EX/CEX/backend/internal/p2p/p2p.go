@@ -49,9 +49,26 @@ func (m *Manager) seedAds() {
 		{AdID: "AD-05", MerchantName: "瑞丰大宗商行", Verified: true, Orders30d: 2890, CompletionRate: 99.5, AvgReleaseMin: 3, Side: "sell", CryptoCcy: "USDT", FiatCcy: "CNY", Price: 7.20, Available: 410000, MinLimit: 2000, MaxLimit: 500000, PaymentMethods: []string{"银行卡", "微信支付"}, Terms: "支持大额，收款确认后立即放币。"},
 		// USD / EUR Global P2P
 		{AdID: "AD-06", MerchantName: "GlobalPrime_OTC", Verified: true, Orders30d: 4120, CompletionRate: 99.9, AvgReleaseMin: 2, Side: "buy", CryptoCcy: "USDT", FiatCcy: "USD", Price: 1.001, Available: 500000, MinLimit: 100, MaxLimit: 100000, PaymentMethods: []string{"Wise", "Revolut", "SEPA Instant"}, Terms: "Verified institutional desk. Instant release on settlement."},
-		{AdID: "AD-07", MerchantName: "EuroDesk_Pro", Verified: true, Orders30d: 1940, CompletionRate: 99.4, AvgReleaseMin: 4, Side: "buy", CryptoCcy: "BTC", FiatCcy: "USD", Price: 97680, Available: 6.5, MinLimit: 500, MaxLimit: 150000, PaymentMethods: []string{"Bank Transfer", "Wise"}, Terms: "Zero-fee BTC OTC desk."},
+		{AdID: "AD-07", MerchantName: "EuroDesk_Pro", Verified: true, Orders30d: 1940, CompletionRate: 99.4, AvgReleaseMin: 4, Side: "buy", CryptoCcy: "BTC", FiatCcy: "USD", Price: 0, Available: 6.5, MinLimit: 500, MaxLimit: 150000, PaymentMethods: []string{"Bank Transfer", "Wise"}, Terms: "Zero-fee BTC OTC desk. Price tracks live OKX spot +0.2%."},
 		{AdID: "AD-08", MerchantName: "Pacific_OTC_HK", Verified: true, Orders30d: 2630, CompletionRate: 99.8, AvgReleaseMin: 2, Side: "sell", CryptoCcy: "USDT", FiatCcy: "USD", Price: 0.999, Available: 400000, MinLimit: 100, MaxLimit: 100000, PaymentMethods: []string{"FPS", "Wise", "Bank Transfer"}, Terms: "Same-day bank & FPS payout."},
 	}
+}
+
+func (m *Manager) effectiveAdPrice(a domain.P2PAd) float64 {
+	// Always anchor seeded non-stablecoin OTC ads (e.g. AD-07 BTC/USD) to live spot price,
+	// even if an older static price was loaded from persisted disk snapshots.
+	isSeededVolatile := len(a.AdID) >= 4 && a.AdID[:3] == "AD-" && a.AdID[3] != 'U' && a.CryptoCcy != "USDT" && a.CryptoCcy != "USDC"
+	if a.Price > 0 && !isSeededVolatile {
+		return a.Price
+	}
+	spot := m.eng.GetUSDPrice(a.CryptoCcy)
+	if spot <= 0 {
+		spot = 1
+	}
+	if a.FiatCcy == "CNY" {
+		return math.Round(spot*7.24*100) / 100
+	}
+	return math.Round(spot*1.002*100) / 100
 }
 
 func (m *Manager) ListAds(side, cryptoCcy, fiatCcy string) []domain.P2PAd {
@@ -68,6 +85,7 @@ func (m *Manager) ListAds(side, cryptoCcy, fiatCcy string) []domain.P2PAd {
 		if fiatCcy != "" && a.FiatCcy != fiatCcy {
 			continue
 		}
+		a.Price = m.effectiveAdPrice(a)
 		out = append(out, a)
 	}
 	return out
@@ -127,7 +145,8 @@ func (m *Manager) CreateOrder(userID string, isDemo bool, adID string, fiatAmoun
 	if fiatAmount < ad.MinLimit || fiatAmount > ad.MaxLimit {
 		return nil, fmt.Errorf("amount %.2f outside merchant limits [%.0f - %.0f] %s", fiatAmount, ad.MinLimit, ad.MaxLimit, ad.FiatCcy)
 	}
-	cryptoAmt := math.Round((fiatAmount/ad.Price)*1e6) / 1e6
+	effPx := m.effectiveAdPrice(*ad)
+	cryptoAmt := math.Round((fiatAmount/effPx)*1e6) / 1e6
 	if cryptoAmt > ad.Available {
 		return nil, fmt.Errorf("merchant available quantity insufficient")
 	}
@@ -151,7 +170,7 @@ func (m *Manager) CreateOrder(userID string, isDemo bool, adID string, fiatAmoun
 		Side:          ad.Side,
 		CryptoCcy:     ad.CryptoCcy,
 		FiatCcy:       ad.FiatCcy,
-		Price:         ad.Price,
+		Price:         effPx,
 		CryptoAmount:  cryptoAmt,
 		FiatAmount:    fiatAmount,
 		PaymentMethod: paymentMethod,

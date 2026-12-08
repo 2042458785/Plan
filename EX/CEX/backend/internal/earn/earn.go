@@ -56,10 +56,10 @@ func (m *Manager) seedProducts() {
 		{ProductID: "STK-SOL", Category: "onchain_staking", Currency: "SOL", Name: "SOL 链上质押 (OKSOL)", APR: 7.95, TermDays: 0, MinAmount: 0.1, RewardCcy: "SOL", TotalStaked: 4_820_000, RiskLevel: "低风险", Tag: "MEV 加成"},
 		{ProductID: "STK-TON", Category: "onchain_staking", Currency: "TON", Name: "TON 链上验证节点质押", APR: 5.60, TermDays: 7, MinAmount: 1, RewardCcy: "TON", TotalStaked: 28_500_000, RiskLevel: "低风险", Tag: "生态精选"},
 
-		// Dual Investment (双币赢)
-		{ProductID: "DUAL-BTC-BUY", Category: "dual_invest", Currency: "USDT", Name: "BTC 双币赢 · 低买 (目标价 $93,000)", APR: 64.5, TermDays: 7, MinAmount: 50, TargetPrice: math.Round(btcPx*0.955), Direction: "buy_low", RewardCcy: "BTC/USDT", TotalStaked: 95_000_000, RiskLevel: "中高风险", Tag: "高年化"},
-		{ProductID: "DUAL-BTC-SELL", Category: "dual_invest", Currency: "BTC", Name: "BTC 双币赢 · 高卖 (目标价 $102,000)", APR: 58.2, TermDays: 7, MinAmount: 0.005, TargetPrice: math.Round(btcPx*1.048), Direction: "sell_high", RewardCcy: "USDT/BTC", TotalStaked: 1_240, RiskLevel: "中高风险", Tag: "止盈增强"},
-		{ProductID: "DUAL-ETH-BUY", Category: "dual_invest", Currency: "USDT", Name: "ETH 双币赢 · 低买 (目标价 $3,500)", APR: 78.4, TermDays: 5, MinAmount: 50, TargetPrice: math.Round(ethPx*0.95), Direction: "buy_low", RewardCcy: "ETH/USDT", TotalStaked: 48_000_000, RiskLevel: "中高风险", Tag: "热门"},
+		// Dual Investment (双币赢 — prices dynamically anchored to live OKX spot in Products())
+		{ProductID: "DUAL-BTC-BUY", Category: "dual_invest", Currency: "USDT", Name: "BTC 双币赢 · 低买", APR: 64.5, TermDays: 7, MinAmount: 50, TargetPrice: math.Round(btcPx*0.955), Direction: "buy_low", RewardCcy: "BTC/USDT", TotalStaked: 95_000_000, RiskLevel: "中高风险", Tag: "高年化"},
+		{ProductID: "DUAL-BTC-SELL", Category: "dual_invest", Currency: "BTC", Name: "BTC 双币赢 · 高卖", APR: 58.2, TermDays: 7, MinAmount: 0.005, TargetPrice: math.Round(btcPx*1.048), Direction: "sell_high", RewardCcy: "USDT/BTC", TotalStaked: 1_240, RiskLevel: "中高风险", Tag: "止盈增强"},
+		{ProductID: "DUAL-ETH-BUY", Category: "dual_invest", Currency: "USDT", Name: "ETH 双币赢 · 低买", APR: 78.4, TermDays: 5, MinAmount: 50, TargetPrice: math.Round(ethPx*0.95), Direction: "buy_low", RewardCcy: "ETH/USDT", TotalStaked: 48_000_000, RiskLevel: "中高风险", Tag: "热门"},
 
 		// Shark Fin (鲨鱼鳍)
 		{ProductID: "SF-BTC-BULL", Category: "shark_fin", Currency: "USDT", Name: "BTC 看涨鲨鱼鳍 · 7天保本", APR: 5.0, MaxAPR: 26.8, TermDays: 7, MinAmount: 100, Direction: "bullish", RangeLow: math.Round(btcPx*1.01), RangeHigh: math.Round(btcPx*1.09), RewardCcy: "USDT", TotalStaked: 210_000_000, RiskLevel: "保本结构化", Tag: "100%保本"},
@@ -129,10 +129,40 @@ func (m *Manager) accrueYieldAndLTV() {
 func (m *Manager) Products(category string) []domain.EarnProduct {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	btcPx := m.eng.GetUSDPrice("BTC")
+	ethPx := m.eng.GetUSDPrice("ETH")
 	out := make([]domain.EarnProduct, 0, len(m.products))
 	for _, p := range m.products {
 		if category != "" && p.Category != category {
 			continue
+		}
+		// Dynamically anchor structured product strike/range to real live OKX spot price
+		switch p.ProductID {
+		case "DUAL-BTC-BUY":
+			if btcPx > 0 {
+				p.TargetPrice = math.Round(btcPx*0.955/100) * 100
+				p.Name = fmt.Sprintf("BTC 双币赢 · 低买 (目标价 $%.0f)", p.TargetPrice)
+			}
+		case "DUAL-BTC-SELL":
+			if btcPx > 0 {
+				p.TargetPrice = math.Round(btcPx*1.048/100) * 100
+				p.Name = fmt.Sprintf("BTC 双币赢 · 高卖 (目标价 $%.0f)", p.TargetPrice)
+			}
+		case "DUAL-ETH-BUY":
+			if ethPx > 0 {
+				p.TargetPrice = math.Round(ethPx*0.95/10) * 10
+				p.Name = fmt.Sprintf("ETH 双币赢 · 低买 (目标价 $%.0f)", p.TargetPrice)
+			}
+		case "SF-BTC-BULL":
+			if btcPx > 0 {
+				p.RangeLow = math.Round(btcPx*1.01/100) * 100
+				p.RangeHigh = math.Round(btcPx*1.09/100) * 100
+			}
+		case "SF-ETH-BULL":
+			if ethPx > 0 {
+				p.RangeLow = math.Round(ethPx*1.01/10) * 10
+				p.RangeHigh = math.Round(ethPx*1.10/10) * 10
+			}
 		}
 		out = append(out, p)
 	}

@@ -67,6 +67,18 @@ type MatchResult struct {
 	RejectReason string
 }
 
+// RestoreOrder re-inserts a persisted open or pending-trigger user order on startup
+// without triggering immediate matching against the initial seed book.
+func (ob *OrderBook) RestoreOrder(ord *domain.Order) {
+	ob.mu.Lock()
+	defer ob.mu.Unlock()
+	if ord.State == domain.OrderPendingTrigger || ord.OrderType == domain.OrderTrigger || ord.OrderType == domain.OrderTrailingStop {
+		ob.triggers[ord.OrderID] = ord
+		return
+	}
+	ob.addRestingLocked(ord)
+}
+
 // Submit inserts or matches an order against the book atomically.
 func (ob *OrderBook) Submit(ord *domain.Order) MatchResult {
 	ob.mu.Lock()

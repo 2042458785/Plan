@@ -279,6 +279,7 @@ type OptionPosition struct {
 	Contracts     float64 `json:"contracts"`
 	EntryPrice    float64 `json:"entryPx"`
 	MarkPrice     float64 `json:"markPx"`
+	Margin        float64 `json:"margin,omitempty"`
 	UnrealizedPnL float64 `json:"upl"`
 	Delta         float64 `json:"delta"`
 	CreatedAt     int64   `json:"cTime"`

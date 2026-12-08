@@ -47,8 +47,8 @@ func (m *Manager) seedLeadTraders() {
 			MainPairs: []string{"BTC-USDT-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP"},
 			EquityCurve: []float64{100, 108, 114, 112, 125, 138, 146, 159, 174, 189, 212, 248.6},
 			OpenPositions: []domain.Position{
-				{InstID: "BTC-USDT-SWAP", PosSide: domain.PosLong, Leverage: 10, Size: 4.5, AvgPrice: 95800, Margin: 43110},
-				{InstID: "ETH-USDT-SWAP", PosSide: domain.PosLong, Leverage: 8, Size: 65, AvgPrice: 3610, Margin: 29331},
+				{InstID: "BTC-USDT-SWAP", PosSide: domain.PosLong, Leverage: 10, Size: 4.5},
+				{InstID: "ETH-USDT-SWAP", PosSide: domain.PosLong, Leverage: 8, Size: 65},
 			},
 		},
 		{
@@ -59,7 +59,7 @@ func (m *Manager) seedLeadTraders() {
 			MainPairs: []string{"SOL-USDT-SWAP", "SUI-USDT-SWAP", "TON-USDT-SWAP"},
 			EquityCurve: []float64{100, 115, 109, 134, 158, 149, 182, 215, 240, 290, 325, 364.3},
 			OpenPositions: []domain.Position{
-				{InstID: "SOL-USDT-SWAP", PosSide: domain.PosLong, Leverage: 15, Size: 820, AvgPrice: 228.5, Margin: 12491},
+				{InstID: "SOL-USDT-SWAP", PosSide: domain.PosLong, Leverage: 15, Size: 820},
 			},
 		},
 		{
@@ -70,7 +70,7 @@ func (m *Manager) seedLeadTraders() {
 			MainPairs: []string{"BTC-USDT-SWAP", "ETH-USDT-SWAP", "OKB-USDT-SWAP"},
 			EquityCurve: []float64{100, 105, 109, 113, 118, 124, 130, 136, 142, 149, 156, 162.4},
 			OpenPositions: []domain.Position{
-				{InstID: "BTC-USDT-SWAP", PosSide: domain.PosLong, Leverage: 5, Size: 12.0, AvgPrice: 96400, Margin: 231360},
+				{InstID: "BTC-USDT-SWAP", PosSide: domain.PosLong, Leverage: 5, Size: 12.0},
 			},
 		},
 		{
@@ -81,7 +81,7 @@ func (m *Manager) seedLeadTraders() {
 			MainPairs: []string{"DOGE-USDT-SWAP", "PEPE-USDT-SWAP", "XRP-USDT-SWAP"},
 			EquityCurve: []float64{100, 128, 112, 165, 210, 194, 260, 315, 385, 420, 455, 492.8},
 			OpenPositions: []domain.Position{
-				{InstID: "DOGE-USDT-SWAP", PosSide: domain.PosLong, Leverage: 10, Size: 250000, AvgPrice: 0.415, Margin: 10375},
+				{InstID: "DOGE-USDT-SWAP", PosSide: domain.PosLong, Leverage: 10, Size: 250000},
 			},
 		},
 		{
@@ -92,7 +92,7 @@ func (m *Manager) seedLeadTraders() {
 			MainPairs: []string{"BTC-USDT-SWAP", "ETH-USDT-SWAP", "BNB-USDT-SWAP"},
 			EquityCurve: []float64{100, 107, 115, 121, 129, 138, 145, 156, 164, 175, 184, 194.5},
 			OpenPositions: []domain.Position{
-				{InstID: "ETH-USDT-SWAP", PosSide: domain.PosLong, Leverage: 6, Size: 90, AvgPrice: 3645, Margin: 54675},
+				{InstID: "ETH-USDT-SWAP", PosSide: domain.PosLong, Leverage: 6, Size: 90},
 			},
 		},
 	}
@@ -126,12 +126,25 @@ func (m *Manager) stepMirroring() {
 	defer m.mu.Unlock()
 
 	traderMap := make(map[string]*domain.LeadTrader, len(m.traders))
-	for _, t := range m.traders {
+	for tIdx, t := range m.traders {
 		traderMap[t.TraderID] = t
 		for i := range t.OpenPositions {
 			p := &t.OpenPositions[i]
 			mark := m.eng.GetMarkPrice(p.InstID)
 			if mark > 0 {
+				// Anchor lead position entry dynamically to live market price on first tick or if drifted > 20%
+				if p.AvgPrice <= 0 || math.Abs(p.AvgPrice-mark)/mark > 0.20 {
+					offset := 0.012 + float64((tIdx+i)%4)*0.005
+					if p.PosSide == domain.PosLong {
+						p.AvgPrice = math.Round(mark*(1-offset)*10000) / 10000
+					} else {
+						p.AvgPrice = math.Round(mark*(1+offset)*10000) / 10000
+					}
+					if p.Leverage <= 0 {
+						p.Leverage = 10
+					}
+					p.Margin = math.Round((p.AvgPrice*p.Size/p.Leverage)*100) / 100
+				}
 				p.MarkPrice = mark
 				if p.PosSide == domain.PosLong {
 					p.UnrealizedPnL = math.Round((mark-p.AvgPrice)*p.Size*100) / 100
@@ -170,6 +183,7 @@ func (m *Manager) stepMirroring() {
 }
 
 func (m *Manager) LeadTraders(sortBy string) []domain.LeadTrader {
+	m.stepMirroring()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]domain.LeadTrader, len(m.traders))
