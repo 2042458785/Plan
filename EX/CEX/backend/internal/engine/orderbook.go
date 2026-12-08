@@ -563,11 +563,35 @@ func (ob *OrderBook) SetLastPrice(px float64) {
 func (ob *OrderBook) SetExternalBook(bids, asks []domain.PriceLevel) {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
+	// When fast WS books5 (5 levels) arrives, update top-5 levels while preserving
+	// deeper levels (6..25) from REST snapshot so the order book never shrinks to 5 rows!
 	if len(bids) > 0 {
-		ob.extBids = bids
+		if len(bids) <= 5 && len(ob.extBids) > 5 {
+			tail := make([]domain.PriceLevel, 0, len(ob.extBids))
+			minTopBid := bids[len(bids)-1].Price
+			for _, lv := range ob.extBids {
+				if lv.Price < minTopBid {
+					tail = append(tail, lv)
+				}
+			}
+			ob.extBids = append(bids, tail...)
+		} else {
+			ob.extBids = bids
+		}
 	}
 	if len(asks) > 0 {
-		ob.extAsks = asks
+		if len(asks) <= 5 && len(ob.extAsks) > 5 {
+			tail := make([]domain.PriceLevel, 0, len(ob.extAsks))
+			maxTopAsk := asks[len(asks)-1].Price
+			for _, lv := range ob.extAsks {
+				if lv.Price > maxTopAsk {
+					tail = append(tail, lv)
+				}
+			}
+			ob.extAsks = append(asks, tail...)
+		} else {
+			ob.extAsks = asks
+		}
 	}
 }
 

@@ -534,20 +534,23 @@ func (f *OKXFeed) FetchRealOptionChain(underlying string, spotPx float64) ([]dom
 		markUSD := tk[0] * fwd
 		bidUSD := tk[1] * fwd
 		askUSD := tk[2] * fwd
-		if markUSD <= 0 {
-			// Fallback to mid or intrinsic+time value
-			if bidUSD > 0 && askUSD > 0 {
+		if bidUSD > 0 && askUSD > 0 {
+			if bidUSD > askUSD {
+				bidUSD, askUSD = askUSD, bidUSD
+			}
+			if markUSD < bidUSD || markUSD > askUSD {
 				markUSD = (bidUSD + askUSD) / 2
 			}
-		}
-		if markUSD <= 0 {
-			continue
-		}
-		if bidUSD <= 0 {
-			bidUSD = markUSD * 0.985
-		}
-		if askUSD <= 0 {
-			askUSD = markUSD * 1.015
+		} else {
+			if markUSD <= 0 {
+				continue
+			}
+			if bidUSD <= 0 || bidUSD >= markUSD {
+				bidUSD = markUSD * 0.985
+			}
+			if askUSD <= 0 || askUSD <= markUSD {
+				askUSD = markUSD * 1.015
+			}
 		}
 		intr := 0.0
 		if optType == "C" && spotPx > strike {
